@@ -11,8 +11,6 @@ name: "koan: sync with Zed"
 #                 with the job's own token would not start CI/CD, and a merge
 #                 bringing Zed's workflow changes needs the workflows scope.
 #   KOAN_TOKEN    issues on radiosilence/koan
-#   CARGO_REGISTRY_TOKEN  read only to tell whether publishing is set up:
-#                 until it is, the version is not moved
 on:
   schedule:
     - cron: "0 3 * * 2"
@@ -121,14 +119,8 @@ jobs:
 
       - name: Move the version where the crates changed
         if: steps.merge.outputs.merged == 'true'
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
           set -euo pipefail
-          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
-            echo "::notice::publishing is not set up; the version stays"
-            exit 0
-          fi
           answer=$(bun script/koan/publish-gpui-koan.ts --zed . --report-changes | tail -1)
           if [ "$answer" != changed ]; then
             echo "the published crates are unchanged; the version stays"

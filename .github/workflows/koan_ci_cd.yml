@@ -7,9 +7,11 @@ name: "koan: CI/CD"
 # release (and its tag, `gpui-koan-v<version>`) is made by CI.
 #
 # Configuration:
-#   secrets.CARGO_REGISTRY_TOKEN  crates.io token, publish scope for gpui-koan*;
-#                                 until it is set nothing is released
 #   secrets.KOAN_TOKEN            pull requests on radiosilence/koan
+#
+# crates.io is reached through trusted publishing: each gpui-koan crate trusts
+# this workflow, which exchanges its OIDC identity for a short-lived token, so
+# no registry secret is kept.
 #
 # Once radiosilence/koan builds on gpui-koan, every run also builds and tests
 # it against the staged crates, and a release opens a koan pull request
@@ -56,7 +58,6 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           GH_TOKEN: ${{ github.token }}
-          PUBLISHING: ${{ secrets.CARGO_REGISTRY_TOKEN != '' }}
         run: |
           set -euo pipefail
           # As koan's: a push releases when it changes the version and that
@@ -81,10 +82,6 @@ jobs:
                 exit 1
               fi
             fi
-          fi
-          if [ "$release" = true ] && [ "$EVENT" != pull_request ] && [ "$PUBLISHING" != true ]; then
-            echo "::notice::gpui-koan $version would be released, but CARGO_REGISTRY_TOKEN is not set"
-            release=false
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "release=$release" >> "$GITHUB_OUTPUT"
@@ -284,6 +281,9 @@ jobs:
     timeout-minutes: 300
     needs: [changes, check-version]
     if: ${{ !cancelled() && needs.check-version.result == 'success' }}
+    permissions:
+      contents: read
+      id-token: write
     env:
       VERSION: ${{ needs.changes.outputs.version }}
     steps:
@@ -294,10 +294,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: stable
+      - id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
       - name: Publish crates
         working-directory: workspace
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         # koan's step. `cargo publish --workspace` resolves dependency order
         # itself and waits for each crate to appear in the index before
         # publishing its dependents. No verification build: `Crates` verified

@@ -51,7 +51,7 @@ objc2.workspace = true
 objc2-foundation = { workspace = true, features = ["NSThread", "NSOperation", "NSUserActivity", "block2"] }
 objc2-ui-kit = { workspace = true, features = ["UIColor", "UIFeedbackGenerator", "UIImpactFeedbackGenerator", "UIInteraction", "UINotificationFeedbackGenerator", "UISelectionFeedbackGenerator", "UITextInteraction", "objc2-uniform-type-identifiers"] }
 objc2-uniform-type-identifiers.workspace = true
-objc2-quartz-core = { workspace = true, features = ["CADisplayLink"] }
+objc2-quartz-core = { workspace = true, features = ["CADisplayLink", "CAFrameRateRange"] }
 objc2-core-foundation = { workspace = true, default-features = true }
 parking_lot.workspace = true
 raw-window-handle.workspace = true

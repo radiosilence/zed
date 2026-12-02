@@ -11,21 +11,21 @@ use crate::{
     AsyncWindowContext, AtlasTile, AvailableSpace, Background, BorderStyle, Bounds, BoxShadow,
     Capslock, Context, Corners, CursorHideMode, CursorStyle, Decorations, DevicePixels,
     DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId, Edges, Effect, Entity,
-    EntityId, EventEmitter, FileDropEvent, FontId, Global, GlobalElementId, GlyphId, GpuSpecs,
-    Hsla, InputHandler, InputPreference, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent,
-    Keystroke, KeystrokeEvent, LayoutId, LineLayoutIndex, Modifiers, ModifiersChangedEvent,
-    MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent, MouseUpEvent, PaintedPath, Path,
-    PathHash, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
-    PlatformWindow, Point, PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Render,
-    RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams, Replay, ResizeEdge,
-    SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow,
-    SharedString, Size, SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style,
-    SubpixelSprite, Subscription, SystemWindowTab, SystemWindowTabController, TabStopMap, Task,
-    TextInputConfiguration, TextInputStateChange, TextRenderingMode, TextStyle,
-    TextStyleRefinement, ThermalState, TransformationMatrix, Underline, UnderlineStyle,
-    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations,
-    WindowInsets, WindowOptions, WindowParams, WindowTextSystem, WindowVisibility, point,
-    prelude::*, px, rems, size, transparent_black,
+    EntityId, EventEmitter, FileDropEvent, FontId, FrameCadence, Global, GlobalElementId, GlyphId,
+    GpuSpecs, Hsla, InputHandler, InputPreference, IsZero, KeyBinding, KeyContext, KeyDownEvent,
+    KeyEvent, Keystroke, KeystrokeEvent, LayoutId, LineLayoutIndex, Modifiers,
+    ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent, MouseUpEvent,
+    PaintedPath, Path, PathHash, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
+    PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority, PromptButton,
+    PromptLevel, Quad, Render, RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams,
+    Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y,
+    ScaledPixels, Scene, Shadow, SharedString, Size, SpriteAnimation, SpriteAnimationId,
+    StrikethroughStyle, Style, SubpixelSprite, Subscription, SystemWindowTab,
+    SystemWindowTabController, TabStopMap, Task, TextInputConfiguration, TextInputStateChange,
+    TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
+    Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+    WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
+    WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
 };
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
@@ -2026,12 +2026,14 @@ impl Window {
                     has_demand_besides_animation || scene_animation_interval.get().is_some();
 
                 let should_throttle = !request_frame_options.require_presentation;
-                let inactive_without_high_rate_input =
-                    should_throttle && !active.get() && !high_rate_input;
+                let inactive_without_high_rate_input = !active.get() && !high_rate_input;
                 let (thermal_state, power_mode) =
                     power_state.unwrap_or((ThermalState::Nominal, crate::PowerMode::Unknown));
-                let min_frame_interval = minimum_frame_interval(
-                    should_throttle,
+                // The window's frame limits: frames keep to them unless the
+                // platform requires a presentation, and presents with no
+                // frame drawn always do.
+                let frame_limit = minimum_frame_interval(
+                    true,
                     inactive_without_high_rate_input,
                     inactive_frame_interval,
                     low_power_frame_interval,
@@ -2039,6 +2041,7 @@ impl Window {
                     thermal_state,
                     power_mode,
                 );
+                let min_frame_interval = frame_limit.filter(|_| should_throttle);
                 let animation_frame_interval = scene_animation_interval
                     .get()
                     .filter(|interval| !has_demand_besides_animation && !interval.is_zero());
@@ -2081,7 +2084,8 @@ impl Window {
                             && animation_frame_interval == min_frame_interval
                         {
                             profiler::journal::FrameSkipReason::AnimationFrameRateLimit
-                        } else if inactive_without_high_rate_input
+                        } else if should_throttle
+                            && inactive_without_high_rate_input
                             && inactive_frame_interval == min_frame_interval
                         {
                             profiler::journal::FrameSkipReason::InactiveFrameRateLimit
@@ -2126,6 +2130,17 @@ impl Window {
                     || needs_present.get()
                     || scene_animation_interval.get().is_some()
                     || high_rate_input;
+                // A shader whose uniforms changed, or that moves with time,
+                // is presented again with no frame drawn: as often as its
+                // pacing allows, and no more often than the window's frame
+                // limits, which hold these presents as they hold frames.
+                let shader_present = !should_draw
+                    && !needs_present
+                    && handle
+                        .update(&mut cx, |_, window, _| window.wants_shader_present())
+                        .unwrap_or(false);
+                let shader_present_held =
+                    shader_present && frame_pacer.should_defer(now, frame_limit);
                 if should_draw {
                     measure("frame duration", || {
                         handle
@@ -2152,19 +2167,10 @@ impl Window {
                             })
                             .log_err();
                     })
-                } else if needs_present
-                    // A shader whose uniforms changed, or that moves with
-                    // time, is presented again with no frame drawn.
-                    || handle
-                        .update(&mut cx, |_, window, _| {
-                            let at = window.present_time();
-                            let colors = window.take_dynamic_color_present(at);
-                            window.rendered_frame.scene.take_shader_present(at) | colors
-                        })
-                        .unwrap_or(false)
-                {
+                } else if needs_present || (shader_present && !shader_present_held) {
                     handle
                         .update(&mut cx, |_, window, cx| {
+                            window.take_dynamic_color_present(window.present_time());
                             window.advance_scene_animations(cx);
                             window.present();
                         })
@@ -2175,13 +2181,18 @@ impl Window {
                 }
 
                 // A live shader keeps the frames coming, unless the platform
-                // presents shaders itself.
+                // presents shaders itself, as does a present the frame limits
+                // held back. The platform learns how often they are wanted.
                 let live = handle
                     .update(&mut cx, |_, window, _| {
                         let at = window.present_time();
                         let live = (window.rendered_frame.scene.has_live_shaders(at)
                             && !window.platform_window.presents_shaders())
-                            || window.dynamic_colors_live(at);
+                            || window.dynamic_colors_live(at)
+                            || shader_present_held;
+                        window
+                            .platform_window
+                            .set_frame_cadence(window.frame_cadence(at, frame_limit));
                         if window.invalidator.is_dirty()
                             || !window.next_frame_callbacks.borrow().is_empty()
                             || live
@@ -5356,6 +5367,41 @@ impl Window {
             && (scene.dynamic_colors.moving(at) || self.dynamic_colors_moved.get())
     }
 
+    /// Whether a present now, with no frame drawn, would show something the
+    /// frame's shaders or dynamic colours ask to be shown. Takes nothing.
+    fn wants_shader_present(&self) -> bool {
+        let at = self.present_time();
+        self.dynamic_colors_live(at) || self.rendered_frame.scene.wants_shader_present(at)
+    }
+
+    /// How often this window wants frames after the one just made, for the
+    /// platform to pace its frame source by: every refresh while anything
+    /// but shaders and dynamic colours asks for frames, the shortest cadence
+    /// those ask for, held to `frame_limit`, while only they do, and idle
+    /// otherwise.
+    fn frame_cadence(&self, at: Instant, frame_limit: Option<Duration>) -> FrameCadence {
+        if self.invalidator.is_dirty()
+            || self.needs_present.get()
+            || !self.next_frame_callbacks.borrow().is_empty()
+            || self.scene_animation_interval.get().is_some()
+            || self.input_rate_tracker.borrow().is_high_rate()
+        {
+            return FrameCadence::EveryRefresh;
+        }
+        let colors = self.dynamic_colors_live(at).then_some(Duration::ZERO);
+        match self
+            .rendered_frame
+            .scene
+            .shader_cadence(at)
+            .into_iter()
+            .chain(colors)
+            .min()
+        {
+            Some(interval) => FrameCadence::every(interval.max(frame_limit.unwrap_or_default())),
+            None => FrameCadence::Idle,
+        }
+    }
+
     /// Whether the refresh at `at` should present for the frame's dynamic
     /// colours: they move, or the present landing them is due.
     fn take_dynamic_color_present(&self, at: Instant) -> bool {
@@ -5370,11 +5416,15 @@ impl Window {
 
     /// Asks for a present with no frame drawn, so a shader whose uniforms
     /// changed is shown with them. Wakes a parked window; a hidden or
-    /// occluded one stays asleep. Callable from the window's thread; a
-    /// write to a shader's uniforms from another thread asks for the
-    /// present its own way, through the window's waker.
+    /// occluded one stays asleep. While only paced shaders move
+    /// ([`ShaderUniforms::set_present_interval`](crate::ShaderUniforms::set_present_interval)),
+    /// the platform may show it at its next paced frame. Callable from the
+    /// window's thread; a write to a shader's uniforms from another thread
+    /// asks for the present its own way, through the window's waker.
     pub fn request_present(&self) {
-        self.invalidator.wake_platform();
+        if !self.platform_window.wake_for_present() {
+            self.invalidator.wake_platform();
+        }
     }
 
     /// Paints a quad drawn by `program`, reading `uniforms` as each frame is
@@ -9235,7 +9285,7 @@ mod tests {
     use crate::{
         AnyWindowHandle, AppContext as _, BackGestureEvent, BackGesturePhase, Bounds, ContentMask,
         Context, CursorStyle, DispatchPhase, DragMoveEvent, Empty, ExternalDragPayload,
-        ExternalPaths, FileDragPaths, FileDropEvent, FocusHandle, InputEvent as _,
+        ExternalPaths, FileDragPaths, FileDropEvent, FocusHandle, FrameCadence, InputEvent as _,
         InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke, LongPressEvent, MouseButton,
         MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, PlatformInput, Point,
         Render, RequestFrameOptions, ScaledPixels, StatefulInteractiveElement as _, Styled,
@@ -10468,6 +10518,161 @@ mod tests {
                 "presents shaders: {presents}"
             );
         }
+    }
+
+    #[gpui::test]
+    fn a_paced_shader_presents_a_write_at_once_and_its_motion_at_its_interval(
+        cx: &mut TestAppContext,
+    ) {
+        // Long enough that no refresh in the test reaches it.
+        let interval = Duration::from_secs(3600);
+        let uniforms = std::sync::Arc::new(crate::ShaderUniforms::new());
+        uniforms.set_present_interval(interval);
+        uniforms.present_continuously();
+        let window = cx.add_window({
+            let uniforms = uniforms.clone();
+            move |_, _| MovingShader(uniforms)
+        });
+        let test_window = cx.test_window(window.into());
+        cx.update_window(window.into(), |_, window, _| window.active.set(true))
+            .unwrap();
+        assert!(test_window.simulate_scheduled_frame());
+        let presents = test_window.present_count();
+
+        let wakes = test_window.frame_wake_count();
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+        assert_eq!(
+            test_window.present_count(),
+            presents,
+            "its motion waits for its interval"
+        );
+        assert!(
+            test_window.frame_wake_count() > wakes,
+            "while it keeps the frames coming"
+        );
+        assert_eq!(
+            test_window.frame_cadence(),
+            Some(FrameCadence::Paced(interval))
+        );
+
+        uniforms.set(0, 1.0);
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+        assert_eq!(
+            test_window.present_count(),
+            presents + 1,
+            "a write is presented at once"
+        );
+
+        // Other demand asks for every refresh until it is served.
+        cx.update_window(window.into(), |_, window, _| {
+            window.on_next_frame(|window, _| window.on_next_frame(|_, _| {}));
+        })
+        .unwrap();
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+        assert_eq!(
+            test_window.frame_cadence(),
+            Some(FrameCadence::EveryRefresh)
+        );
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+        assert_eq!(
+            test_window.frame_cadence(),
+            Some(FrameCadence::Paced(interval))
+        );
+
+        uniforms.present_until(Some(super::Instant::now()));
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+        assert_eq!(
+            test_window.present_count(),
+            presents + 2,
+            "the present landing its deadline is made at once"
+        );
+        assert_eq!(test_window.frame_cadence(), Some(FrameCadence::Idle));
+    }
+
+    #[test]
+    fn a_frame_source_serving_two_windows_keeps_the_faster_cadence() {
+        let slow = FrameCadence::Paced(Duration::from_millis(200));
+        let quick = FrameCadence::Paced(Duration::from_millis(33));
+        assert_eq!(slow.faster(quick), quick);
+        assert_eq!(FrameCadence::Idle.faster(slow), slow);
+        assert_eq!(
+            quick.faster(FrameCadence::EveryRefresh),
+            FrameCadence::EveryRefresh
+        );
+        assert_eq!(
+            FrameCadence::Idle.faster(FrameCadence::Idle),
+            FrameCadence::Idle
+        );
+        assert_eq!(
+            FrameCadence::every(Duration::ZERO),
+            FrameCadence::EveryRefresh
+        );
+    }
+
+    #[gpui::test]
+    fn low_power_holds_presents_with_no_frame_drawn_to_its_frame_limit(cx: &mut TestAppContext) {
+        // Long enough that no refresh in the test reaches it.
+        let limit = Duration::from_secs(3600);
+        let uniforms = std::sync::Arc::new(crate::ShaderUniforms::new());
+        let window = cx
+            .app
+            .borrow_mut()
+            .open_window(
+                WindowOptions {
+                    low_power_frame_interval: Some(limit),
+                    ..Default::default()
+                },
+                {
+                    let uniforms = uniforms.clone();
+                    move |_, cx| cx.new(|_| MovingShader(uniforms))
+                },
+            )
+            .expect("open test window");
+        let test_window = cx.test_window(window.into());
+        cx.update_window(window.into(), |_, window, _| window.active.set(true))
+            .unwrap();
+        cx.app.borrow_mut().power_mode = crate::PowerMode::LowPower;
+        assert!(test_window.simulate_scheduled_frame());
+        let presents = test_window.present_count();
+
+        uniforms.present_continuously();
+        let wakes = test_window.frame_wake_count();
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+        assert_eq!(
+            test_window.present_count(),
+            presents,
+            "held to the frame limit, as a frame would be"
+        );
+        assert!(
+            test_window.frame_wake_count() > wakes,
+            "and asked for again"
+        );
+        assert_eq!(
+            test_window.frame_cadence(),
+            Some(FrameCadence::Paced(limit))
+        );
+
+        test_window.simulate_frame_request(RequestFrameOptions {
+            require_presentation: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            test_window.present_count(),
+            presents + 1,
+            "a presentation the platform requires keeps to no limit"
+        );
+
+        cx.app.borrow_mut().power_mode = crate::PowerMode::Unknown;
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+        assert_eq!(
+            test_window.present_count(),
+            presents + 2,
+            "out of Low Power Mode the shader presents as it moves"
+        );
+        assert_eq!(
+            test_window.frame_cadence(),
+            Some(FrameCadence::EveryRefresh)
+        );
     }
 
     struct RootView {

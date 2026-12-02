@@ -180,6 +180,23 @@ impl AppCell {
     }
 }
 
+/// Wakes every window's frame source once something its frame limits
+/// depend on changed, so each makes a frame and tells its platform how
+/// often it wants them now: one whose platform presents its shaders itself
+/// makes none on its own while only they move.
+fn wake_windows(app: &AppCell) {
+    let invalidators: Vec<_> = app
+        .borrow()
+        .windows
+        .values()
+        .filter_map(|window| window.as_deref())
+        .map(|window| window.invalidator.clone())
+        .collect();
+    for invalidator in invalidators {
+        invalidator.wake_platform();
+    }
+}
+
 #[doc(hidden)]
 #[derive(Deref, DerefMut)]
 pub struct AppRef<'a>(Ref<'a, App>);
@@ -982,7 +999,7 @@ pub struct App {
     pub(crate) reduce_motion: bool,
     /// Origin of the shared clock that phase-locks synced repeating animations.
     pub(crate) synced_animation_epoch: Instant,
-    power_mode: PowerMode,
+    pub(crate) power_mode: PowerMode,
     /// Whether the app was created by [`Application::new_inaccessible`]. No
     /// accesskit APIs will be called when this flag is set.
     pub(crate) accessibility_force_disabled: bool,
@@ -1150,10 +1167,13 @@ impl App {
             let app = Rc::downgrade(&app);
             move || {
                 if let Some(app) = app.upgrade() {
-                    let cx = &mut app.borrow_mut();
-                    cx.thermal_state_observers
-                        .clone()
-                        .retain(move |callback| (callback)(cx));
+                    {
+                        let cx = &mut app.borrow_mut();
+                        cx.thermal_state_observers
+                            .clone()
+                            .retain(move |callback| (callback)(cx));
+                    }
+                    wake_windows(&app);
                 }
             }
         }));
@@ -1223,6 +1243,7 @@ impl App {
                 if let Some(app) = app.upgrade() {
                     let power_mode = app.borrow().platform.power_mode();
                     app.borrow_mut().power_mode = power_mode;
+                    wake_windows(&app);
                 }
             }
         }));

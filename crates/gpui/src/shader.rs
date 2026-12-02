@@ -4,14 +4,17 @@
 //!
 //! A window presents the last frame again, with no layout or paint, while a
 //! shader on screen asks it to: when its uniforms change, and at every
-//! refresh until the deadline its uniforms set ([`ShaderUniforms::present_until`]).
-//! So motion that a program works out from `time` costs a present per
-//! refresh and nothing more, and a window at rest presents nothing.
+//! refresh until the deadline its uniforms set ([`ShaderUniforms::present_until`]),
+//! or every so often for motion paced to an interval
+//! ([`ShaderUniforms::set_present_interval`]). So motion that a program
+//! works out from `time` costs a present per refresh, or per interval, and
+//! nothing more, and a window at rest presents nothing.
 
 use scheduler::Instant;
 use std::cell::Cell;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::time::Duration;
 
 use parking_lot::{Mutex, ReentrantMutex, ReentrantMutexGuard};
 
@@ -126,6 +129,13 @@ pub struct ShaderUniforms {
     until: AtomicU64,
     /// The present after `until` passes, not yet made.
     landing: AtomicBool,
+    /// The least nanoseconds between presents made because the shader
+    /// moves; 0 for every refresh.
+    interval: AtomicU64,
+    /// Nanoseconds from [`shader_epoch`] to the latest present that showed
+    /// the shader, which its next paced present counts from; `i64::MIN`
+    /// for none yet.
+    last_present: AtomicI64,
     /// Odd while a publish is being made.
     sequence: AtomicU64,
     /// Held for a whole publish, reentrantly, with the publish's depth.
@@ -155,6 +165,11 @@ type Taken = (i64, [f32; SHADER_UNIFORMS], [u16; SHADER_UNIFORMS / 4]);
 /// How many times a present looks again at a publish in progress before it
 /// shows the last copy instead.
 const READ_SPINS: u32 = 64;
+
+/// The most a paced present may come before its interval has passed: about
+/// half a 120 Hz refresh, and never more than an eighth of the interval, so
+/// a refresh arriving a little early is not put off by a whole refresh.
+const PACING_SLACK: Duration = Duration::from_millis(4);
 
 /// A number for each thread, from 1.
 fn thread_number() -> u64 {
@@ -190,6 +205,8 @@ impl Default for ShaderUniforms {
             changed: AtomicBool::new(false),
             until: AtomicU64::new(0),
             landing: AtomicBool::new(false),
+            interval: AtomicU64::new(0),
+            last_present: AtomicI64::new(i64::MIN),
             sequence: AtomicU64::new(0),
             writer: ReentrantMutex::new(Cell::new(0)),
             owner: AtomicU64::new(0),
@@ -364,9 +381,11 @@ impl ShaderUniforms {
         (since_epoch(at) - origin) as f64 / 1e9
     }
 
-    /// Presented at every refresh until `deadline`, and once after it, so a
-    /// motion's last value lands; `None` to stop. A deadline of
-    /// [`Instant`]'s far future runs until replaced. Replaces the last.
+    /// Presented as it moves until `deadline`, at every refresh or as its
+    /// [`present interval`](Self::set_present_interval) paces it, and once
+    /// after the deadline, so a motion's last value lands; `None` to stop.
+    /// A deadline of [`Instant`]'s far future runs until replaced. Replaces
+    /// the last.
     pub fn present_until(&self, deadline: Option<Instant>) {
         let nanos = deadline.map_or(0, |at| since_epoch(at).max(1) as u64);
         self.until.store(nanos, Ordering::Relaxed);
@@ -374,7 +393,7 @@ impl ShaderUniforms {
         self.changed.store(true, Ordering::Relaxed);
     }
 
-    /// Presents at every refresh with no end, until `present_until` is set
+    /// Presented as it moves with no end, until `present_until` is set
     /// again.
     pub fn present_continuously(&self) {
         self.until.store(u64::MAX, Ordering::Relaxed);
@@ -382,14 +401,51 @@ impl ShaderUniforms {
         self.changed.store(true, Ordering::Relaxed);
     }
 
+    /// Holds the presents made because the shader moves with time at least
+    /// `interval` apart, counted from the latest present that showed it,
+    /// for motion too slow or too decorative to be worth every refresh: a
+    /// fill creeping a few pixels a second, a background drifting. Zero,
+    /// the default, presents at every refresh while it moves.
+    ///
+    /// A write, the present landing a deadline, a moving dynamic colour and
+    /// a present that could not read the uniforms whole are still shown at
+    /// once. A paced shader is still live: it keeps the window's refreshes
+    /// coming, which the platform may slow to the interval while nothing
+    /// else moves. The window's frame limits, such as Low Power Mode's,
+    /// hold every present with no frame drawn as they hold frames.
+    pub fn set_present_interval(&self, interval: Duration) {
+        let nanos = u64::try_from(interval.as_nanos()).unwrap_or(u64::MAX);
+        self.interval.store(nanos, Ordering::Relaxed);
+    }
+
+    /// The least time between presents made because the shader moves: see
+    /// [`set_present_interval`](Self::set_present_interval).
+    pub fn present_interval(&self) -> Duration {
+        Duration::from_nanos(self.interval.load(Ordering::Relaxed))
+    }
+
     fn moving(&self, now: Instant) -> bool {
         let until = self.until.load(Ordering::Relaxed);
         until != 0 && (since_epoch(now).max(0) as u64) < until
     }
 
+    /// Whether the shader's present interval has passed at `now` since the
+    /// latest present that showed it, give or take the slack refreshes
+    /// arrive with.
+    fn interval_passed(&self, now: Instant) -> bool {
+        let interval = self.interval.load(Ordering::Relaxed);
+        let last_present = self.last_present.load(Ordering::Relaxed);
+        if interval == 0 || last_present == i64::MIN {
+            return true;
+        }
+        let slack = (interval / 8).min(PACING_SLACK.as_nanos() as u64);
+        let elapsed = since_epoch(now).saturating_sub(last_present);
+        elapsed >= 0 && (elapsed as u64).saturating_add(slack) >= interval
+    }
+
     /// Whether the window should keep its refreshes coming for this shader
-    /// at `now`: before its deadline, at the present that lands it, and
-    /// after a present that could not read it whole.
+    /// at `now`: before its deadline, paced or not, at the present that
+    /// lands it, and after a present that could not read it whole.
     pub fn is_live(&self, now: Instant) -> bool {
         self.moving(now)
             || self.landing.load(Ordering::Relaxed)
@@ -398,16 +454,57 @@ impl ShaderUniforms {
             || self.colors_moved.load(Ordering::Relaxed)
     }
 
-    /// Whether the refresh at `now` should present: the uniforms changed
-    /// since this was last asked, the shader moves, the present landing its
-    /// deadline is due, or the last present was stale.
+    /// Whether the present at `now` would show something new of this
+    /// shader that it asks to be shown: its uniforms changed since the last
+    /// present, it moves and its present interval has passed, the present
+    /// landing its deadline is due, a dynamic colour it draws moves or has
+    /// just stopped, or the last present was stale. Takes nothing; the
+    /// present made takes it ([`take_present`](Self::take_present)).
+    pub fn wants_present(&self, now: Instant) -> bool {
+        let moving = self.moving(now);
+        self.changed.load(Ordering::Relaxed)
+            || (moving && self.interval_passed(now))
+            || (!moving && self.landing.load(Ordering::Relaxed))
+            || self.colors_moving(now)
+            || self.colors_moved.load(Ordering::Relaxed)
+            || self.stale.load(Ordering::Relaxed)
+    }
+
+    /// Takes what the present at `now`, which draws this shader, shows of
+    /// it: its change, its landing and its dynamic colours' landing are
+    /// shown, and its next paced present counts from `now`. Whether the
+    /// present showed something the shader asked for, as
+    /// [`wants_present`](Self::wants_present) would have answered.
     pub fn take_present(&self, now: Instant) -> bool {
         let changed = self.changed.swap(false, Ordering::Relaxed);
         let moving = self.moving(now);
+        let due = moving && self.interval_passed(now);
         let landed = !moving && self.landing.swap(false, Ordering::Relaxed);
         let colors = self.colors_moving(now);
         let colors_landed = self.colors_moved.swap(colors, Ordering::Relaxed) && !colors;
-        changed || moving || landed || colors || colors_landed || self.stale.load(Ordering::Relaxed)
+        self.last_present
+            .fetch_max(since_epoch(now), Ordering::Relaxed);
+        changed || due || landed || colors || colors_landed || self.stale.load(Ordering::Relaxed)
+    }
+
+    /// How long the window may wait for its next present for this shader
+    /// at `now`: zero while a change, its landing, a moving or landing
+    /// dynamic colour or a stale present waits to be shown, its present
+    /// interval while it only moves, and `None` while it rests.
+    pub fn present_cadence(&self, now: Instant) -> Option<Duration> {
+        let moving = self.moving(now);
+        let waiting = self.changed.load(Ordering::Relaxed)
+            || (!moving && self.landing.load(Ordering::Relaxed))
+            || self.colors_moving(now)
+            || self.colors_moved.load(Ordering::Relaxed)
+            || self.stale.load(Ordering::Relaxed);
+        if waiting {
+            Some(Duration::ZERO)
+        } else if moving {
+            Some(self.present_interval())
+        } else {
+            None
+        }
     }
 
     /// Every value, as one publish left them.
@@ -595,6 +692,96 @@ mod tests {
         assert!(uniforms.take_present(after), "the present that lands it");
         assert!(!uniforms.take_present(after));
         assert!(!uniforms.is_live(after), "then the window parks");
+    }
+
+    #[test]
+    fn a_paced_shader_presents_as_it_moves_no_more_often_than_its_interval() {
+        let uniforms = ShaderUniforms::new();
+        let interval = Duration::from_millis(100);
+        uniforms.set_present_interval(interval);
+        assert_eq!(uniforms.present_interval(), interval);
+        uniforms.present_continuously();
+        let now = Instant::now();
+        assert!(uniforms.wants_present(now));
+        assert!(uniforms.take_present(now));
+        let soon = now + Duration::from_millis(30);
+        assert!(
+            uniforms.is_live(soon),
+            "a paced shader keeps the refreshes coming"
+        );
+        assert!(
+            !uniforms.wants_present(soon),
+            "but asks for no present within its interval"
+        );
+        assert_eq!(uniforms.present_cadence(soon), Some(interval));
+        let due = now + interval - Duration::from_millis(2);
+        assert!(
+            uniforms.wants_present(due),
+            "a refresh arriving a little early for the interval presents"
+        );
+        assert!(uniforms.take_present(due));
+        assert!(
+            !uniforms.wants_present(due + Duration::from_millis(50)),
+            "and the next interval counts from it"
+        );
+        assert!(uniforms.wants_present(due + interval));
+    }
+
+    #[test]
+    fn a_paced_shader_shows_a_write_and_its_landing_at_once() {
+        let uniforms = ShaderUniforms::new();
+        uniforms.set_present_interval(Duration::from_secs(3600));
+        let now = Instant::now();
+        uniforms.present_until(Some(now + Duration::from_millis(50)));
+        assert!(uniforms.take_present(now));
+        let moving = now + Duration::from_millis(10);
+        assert!(!uniforms.wants_present(moving));
+        assert!(uniforms.set(0, 1.0));
+        assert!(uniforms.wants_present(moving), "a write is shown at once");
+        assert_eq!(uniforms.present_cadence(moving), Some(Duration::ZERO));
+        assert!(uniforms.take_present(moving));
+        assert!(!uniforms.wants_present(moving + Duration::from_millis(10)));
+        let after = now + Duration::from_millis(60);
+        assert!(
+            uniforms.wants_present(after),
+            "the present landing the deadline is not paced"
+        );
+        assert!(uniforms.take_present(after));
+        assert!(!uniforms.wants_present(after));
+        assert!(!uniforms.is_live(after), "then the window parks");
+        assert_eq!(uniforms.present_cadence(after), None);
+    }
+
+    #[test]
+    fn any_present_drawing_a_paced_shader_restarts_its_interval() {
+        let uniforms = ShaderUniforms::new();
+        let interval = Duration::from_millis(100);
+        uniforms.set_present_interval(interval);
+        uniforms.present_continuously();
+        let now = Instant::now();
+        assert!(uniforms.take_present(now));
+        let other = now + Duration::from_millis(60);
+        assert!(
+            !uniforms.take_present(other),
+            "a present another shader asked for draws this one, unasked"
+        );
+        assert!(
+            !uniforms.wants_present(now + interval),
+            "its interval counts from the latest present"
+        );
+        assert!(uniforms.wants_present(other + interval));
+    }
+
+    #[test]
+    fn asking_whether_to_present_takes_nothing() {
+        let uniforms = ShaderUniforms::new();
+        let now = Instant::now();
+        uniforms.set(0, 1.0);
+        assert!(uniforms.wants_present(now));
+        assert!(uniforms.wants_present(now));
+        assert!(uniforms.take_present(now));
+        assert!(!uniforms.wants_present(now));
+        assert_eq!(uniforms.present_cadence(now), None);
     }
 
     #[test]

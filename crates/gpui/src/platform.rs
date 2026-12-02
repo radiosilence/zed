@@ -1129,6 +1129,47 @@ pub struct RequestFrameOptions {
     pub present_at: Option<Instant>,
 }
 
+/// How often a window wants frames after the one just made, as GPUI tells
+/// its platform at the end of each frame ([`PlatformWindow::set_frame_cadence`]).
+/// A platform may slow its frame source to a paced cadence, letting the
+/// display refresh less often.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum FrameCadence {
+    /// At every refresh: the window is dirty, has frame callbacks or
+    /// animations waiting, input is under way, or something moves unpaced.
+    EveryRefresh,
+    /// Only shaders paced with
+    /// [`ShaderUniforms::set_present_interval`](crate::ShaderUniforms::set_present_interval)
+    /// move, or the window's frame limits hold its presents apart: a frame
+    /// this often is enough.
+    Paced(Duration),
+    /// No frames until the window is woken.
+    Idle,
+}
+
+impl FrameCadence {
+    /// A frame every `interval`; every refresh for none.
+    pub fn every(interval: Duration) -> Self {
+        if interval.is_zero() {
+            Self::EveryRefresh
+        } else {
+            Self::Paced(interval)
+        }
+    }
+
+    /// The faster of two cadences, for a frame source serving two windows.
+    pub fn faster(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::EveryRefresh, _) | (_, Self::EveryRefresh) => Self::EveryRefresh,
+            (Self::Paced(first), Self::Paced(second)) => Self::Paced(first.min(second)),
+            (Self::Paced(interval), Self::Idle) | (Self::Idle, Self::Paced(interval)) => {
+                Self::Paced(interval)
+            }
+            (Self::Idle, Self::Idle) => Self::Idle,
+        }
+    }
+}
+
 /// Preserves the first platform frame request time across coalesced notifications.
 ///
 /// Producers may record from a platform thread without waiting for the UI thread.
@@ -1425,6 +1466,21 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn on_button_layout_changed(&self, _callback: Box<dyn FnMut()>) {}
     fn draw(&self, scene: &Scene);
     fn schedule_frame(&self) {}
+    /// Called at the end of each frame with how often the window wants
+    /// frames next. A platform may slow its frame source to a paced
+    /// cadence, but must deliver a frame promptly once its frame waker or
+    /// [`Self::schedule_frame`] is called from outside a frame: that is
+    /// new demand, which the cadence did not foresee.
+    fn set_frame_cadence(&self, _cadence: FrameCadence) {}
+    /// Wakes the frame source for a present with no frame drawn, as
+    /// [`Window::request_present`](crate::Window::request_present) asks once
+    /// a shader's uniforms are written: a source keeping a paced cadence
+    /// may serve it at its next paced frame rather than going back to every
+    /// refresh. Returns whether it took the request; otherwise GPUI wakes
+    /// the frame source as for any frame.
+    fn wake_for_present(&self) -> bool {
+        false
+    }
     /// Whether the platform presents the last frame's moving shaders itself,
     /// off the window's thread, waking the window only for a frame it asks
     /// for or for what the last frame cannot show. A shader that moves then

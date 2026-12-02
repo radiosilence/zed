@@ -321,9 +321,40 @@ impl Scene {
         debug_assert!(self.paths.is_empty(), "paths are not offset");
     }
 
-    /// Whether this refresh at `now` should present again: a shader's
-    /// uniforms changed, or one moves with time. Asks every shader, so each
-    /// one's change is taken once.
+    /// Whether a present at `now` would show something a shader on screen
+    /// asks to be shown, layer groups' included: its uniforms changed, or it
+    /// moves and its pacing lets it present ([`crate::ShaderUniforms::wants_present`]).
+    /// Takes nothing.
+    pub fn wants_shader_present(&self, now: scheduler::Instant) -> bool {
+        self.shaders
+            .iter()
+            .any(|shader| shader.uniforms.wants_present(now))
+            || self
+                .layer_groups
+                .iter()
+                .any(|group| group.wants_shader_present(now))
+    }
+
+    /// How long the window may wait for its next present for the shaders on
+    /// screen at `now`, layer groups' included: the shortest
+    /// [`crate::ShaderUniforms::present_cadence`] among them, and `None`
+    /// while all rest.
+    pub fn shader_cadence(&self, now: scheduler::Instant) -> Option<Duration> {
+        self.shaders
+            .iter()
+            .filter_map(|shader| shader.uniforms.present_cadence(now))
+            .chain(
+                self.layer_groups
+                    .iter()
+                    .filter_map(|group| group.shader_cadence(now)),
+            )
+            .min()
+    }
+
+    /// Takes what the present being made at `now` shows of every shader,
+    /// layer groups' included ([`crate::ShaderUniforms::take_present`]), so
+    /// each one's change is taken once. Whether it showed something one of
+    /// them asked for.
     pub fn take_shader_present(&self, now: scheduler::Instant) -> bool {
         let groups = self
             .layer_groups

@@ -2316,6 +2316,20 @@ impl PlatformWindow for MacWindow {
         }))
     }
 
+    fn set_frame_cadence(&self, cadence: gpui::FrameCadence) {
+        if let Some(metal_frames) = &self.2 {
+            metal_frames.set_cadence(cadence);
+        }
+    }
+
+    fn wake_for_present(&self) -> bool {
+        let Some(metal_frames) = &self.2 else {
+            return false;
+        };
+        metal_frames.wake_for_present();
+        true
+    }
+
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
         self.0.lock().renderer.sprite_atlas().clone()
     }

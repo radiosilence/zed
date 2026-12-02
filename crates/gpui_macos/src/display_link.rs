@@ -60,11 +60,14 @@ use core_graphics::display::CGDirectDisplayID;
 use dispatch2::{
     _dispatch_source_type_data_add, DispatchObject, DispatchQueue, DispatchRetained, DispatchSource,
 };
-use gpui::{FrameRequestSource, PlatformFrameSignal};
-use gpui_apple::{display_link::MetalFrameSource, metal_renderer::PresentPlan};
+use gpui::{FrameCadence, FrameRequestSource, PlatformFrameSignal};
+use gpui_apple::{
+    display_link::{MetalFrameSource, frame_rate_range, paces_presents},
+    metal_renderer::PresentPlan,
+};
 use gpui_util::ResultExt;
 use objc2::{rc::Retained, runtime::ProtocolObject};
-use objc2_quartz_core::CAMetalDrawable;
+use objc2_quartz_core::{CAFrameRateRange, CAMetalDrawable};
 use scheduler::Instant;
 use std::{
     cell::{Cell, RefCell},
@@ -303,13 +306,22 @@ fn unsubscribe(display_id: CGDirectDisplayID, subscriber_id: SubscriberId) {
 /// wake reaches the current link without taking the window's lock.
 ///
 /// The link pauses after any update in which GPUI neither drew, presented,
-/// nor asked for another frame, so an idle window acquires no drawables. GPUI
+/// nor asked for more frames, so an idle window acquires no drawables. GPUI
 /// decides when frames are needed (including presenting after high-rate
-/// input); this only stops the link between those decisions.
+/// input); this only stops the link between those decisions. While GPUI
+/// wants frames only at a paced cadence, the link is slowed to it.
 pub struct MetalFrames {
     source: RefCell<Option<MetalFrameSource>>,
     /// Whether GPUI asked for a frame since the current update began.
     woken: Cell<bool>,
+    /// Whether the main thread is in an update: a wake from within one is
+    /// GPUI keeping its frames coming, which its cadence then paces.
+    in_frame: Cell<bool>,
+    /// How often GPUI wants frames, as the current update said.
+    cadence: Cell<FrameCadence>,
+    /// The frame rates the link was last asked for; `None` for the range
+    /// it was made with.
+    frame_rate: Cell<Option<CAFrameRateRange>>,
     /// What the link's thread presents itself, and hands the main thread.
     off_main: Arc<OffMain>,
 }
@@ -322,6 +334,9 @@ impl MetalFrames {
         Self {
             source: RefCell::default(),
             woken: Cell::default(),
+            in_frame: Cell::default(),
+            cadence: Cell::new(FrameCadence::Idle),
+            frame_rate: Cell::default(),
             off_main: Arc::new(OffMain {
                 wanted: AtomicBool::new(true),
                 busy: AtomicBool::new(false),
@@ -344,6 +359,8 @@ impl MetalFrames {
         if source.is_none() {
             self.off_main.detach();
         }
+        // A new link starts at its own range.
+        self.frame_rate.set(None);
         *self.source.borrow_mut() = source;
     }
 
@@ -359,12 +376,58 @@ impl MetalFrames {
             && let Some(source) = source.as_ref()
         {
             source.set_paused(false);
+            // A wake from outside an update is new demand, which no cadence
+            // foresaw: the link runs at every refresh again until the next
+            // update paces it.
+            if !self.in_frame.get() {
+                self.ask_frame_rate(source, FrameCadence::EveryRefresh);
+            }
+        }
+    }
+
+    /// Wakes the link for a present with no frame drawn, which its thread
+    /// makes from the window's last frame where that frame can show it,
+    /// leaving the main thread asleep. A link pacing the window quickly
+    /// enough keeps its rate; one paced slowly or at rest runs at every
+    /// refresh again.
+    pub fn wake_for_present(&self) {
+        if let Ok(source) = self.source.try_borrow()
+            && let Some(source) = source.as_ref()
+        {
+            source.set_paused(false);
+            if !self.in_frame.get() && !paces_presents(self.cadence.get()) {
+                self.ask_frame_rate(source, FrameCadence::EveryRefresh);
+            }
         }
     }
 
     pub fn begin_frame(&self) {
         self.woken.set(false);
+        self.in_frame.set(true);
+        // Until GPUI says otherwise, it wants no more frames.
+        self.cadence.set(FrameCadence::Idle);
         self.off_main.wanted.store(false, Ordering::Relaxed);
+    }
+
+    /// How often GPUI wants frames after the current update.
+    pub fn set_cadence(&self, cadence: FrameCadence) {
+        self.cadence.set(cadence);
+    }
+
+    /// Asks the link for the frame rates `cadence` wants, unless it has
+    /// them already; an idle cadence leaves them as they are.
+    fn ask_frame_rate(&self, source: &MetalFrameSource, cadence: FrameCadence) {
+        let Some(range) = frame_rate_range(cadence) else {
+            return;
+        };
+        let current = self
+            .frame_rate
+            .get()
+            .or_else(|| frame_rate_range(FrameCadence::EveryRefresh));
+        if current != Some(range) {
+            self.frame_rate.set(Some(range));
+            source.set_frame_rate_range(range);
+        }
     }
 
     pub fn debug_state(&self) -> serde_json::Value {
@@ -382,11 +445,21 @@ impl MetalFrames {
     }
 
     /// Ends an update, pausing the link if GPUI neither used its drawable nor
-    /// asked for another frame while it ran. Returns whether it paused.
+    /// asked for more frames while it ran, and otherwise asking the link
+    /// for the frame rates GPUI's cadence wants. Returns whether it paused.
+    ///
+    /// Shaders moving paced, which the link's thread presents, keep the
+    /// link running though the update asked for nothing.
     pub fn end_frame(&self, used_drawable: bool) -> bool {
-        let pause = !used_drawable && !self.woken.get();
-        if pause && let Some(source) = self.source.borrow().as_ref() {
-            source.set_paused(true);
+        self.in_frame.set(false);
+        let cadence = self.cadence.get();
+        let pause = !used_drawable && !self.woken.get() && cadence == FrameCadence::Idle;
+        if let Some(source) = self.source.borrow().as_ref() {
+            if pause {
+                source.set_paused(true);
+            } else {
+                self.ask_frame_rate(source, cadence);
+            }
         }
         pause
     }
@@ -444,7 +517,8 @@ unsafe impl Send for PendingFrame {}
 
 impl OffMain {
     /// The link's update: presented here when no frame is wanted and the
-    /// plan shows something new and holds for it, handed to the main thread
+    /// plan shows something new and holds for it, let go when only paced
+    /// shaders move and none is due, and handed to the main thread
     /// otherwise. Whether it was presented here.
     ///
     /// Never waits for the plan: the thread presenting is shared by every
@@ -461,11 +535,16 @@ impl OffMain {
                 Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
                 Err(TryLockError::WouldBlock) => None,
             };
-            if let Some(plan) = plan.as_ref().and_then(|plan| plan.as_ref())
-                && plan.moving(frame.present_at)
-                && plan.present(&frame.drawable, frame.present_at)
-            {
-                return true;
+            if let Some(plan) = plan.as_ref().and_then(|plan| plan.as_ref()) {
+                if plan.moving(frame.present_at) {
+                    if plan.present(&frame.drawable, frame.present_at) {
+                        return true;
+                    }
+                } else if plan.waiting(&frame.drawable, frame.present_at) {
+                    // Nothing is due: the drawable goes back unused, and the
+                    // main thread sleeps on.
+                    return false;
+                }
             }
         }
         self.busy.store(true, Ordering::Relaxed);
@@ -805,6 +884,19 @@ mod tests {
 
         frames.begin_frame();
         assert!(frames.end_frame(false), "an idle update pauses the link");
+
+        frames.begin_frame();
+        frames.set_cadence(FrameCadence::Paced(Duration::from_millis(100)));
+        assert!(
+            !frames.end_frame(false),
+            "paced shaders, which the link's thread presents, keep it running"
+        );
+
+        frames.begin_frame();
+        assert!(
+            frames.end_frame(false),
+            "a cadence is the update's own, not the next's"
+        );
     }
 
     // An update is presented on the link's thread only while GPUI wants no
@@ -906,6 +998,18 @@ float4 shade(float2 position, float2 size, float time, constant float *u, textur
         assert!(off_main.take().is_some());
         off_main.done();
         assert!(off_main.update(frame()), "and the next is presented here");
+
+        uniforms.set_present_interval(Duration::from_secs(3600));
+        assert!(
+            !off_main.update(frame()),
+            "a paced shader short of its interval shows nothing new"
+        );
+        assert!(off_main.take().is_none(), "and leaves the main thread be");
+        uniforms.set(0, 1.0);
+        assert!(
+            off_main.update(frame()),
+            "a write to it is presented here at once"
+        );
     }
 
     // A link detached is a generation ended: an update it delivers late, or

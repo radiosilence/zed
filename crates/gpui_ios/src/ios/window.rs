@@ -14,14 +14,15 @@ use super::text_input::TextInputView;
 use super::{CallbackSlot, IosDisplay, platform::IosPlatformState};
 use gpui::{
     AnyWindowHandle, BackGestureEvent, BackGesturePhase, Bounds, Capslock, Corners, DevicePixels,
-    DispatchEventResult, DisplayId, Edges, GpuSpecs, KeyDownEvent, KeyUpEvent, Keystroke,
-    Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
-    PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions, Scene, Size,
-    TextInputConfiguration, TextInputStateChange, TouchEvent, TouchId, TouchPhase,
+    DispatchEventResult, DisplayId, Edges, FrameCadence, GpuSpecs, KeyDownEvent, KeyUpEvent,
+    Keystroke, Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
+    PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions,
+    Scene, Size, TextInputConfiguration, TextInputStateChange, TouchEvent, TouchId, TouchPhase,
     WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowInsets,
     WindowParams, WindowVisibility, px, size,
 };
 use gpui_apple::{
+    display_link::paces_presents,
     main_thread_marker,
     metal_renderer::{Context as MetalContext, MetalRenderer},
 };
@@ -404,6 +405,12 @@ pub(crate) struct IosWindowState {
     input_handler: CallbackSlot<PlatformInputHandler>,
     request_frame_callback: CallbackSlot<Box<dyn FnMut(RequestFrameOptions)>>,
     force_next_frame: Cell<bool>,
+    /// Whether GPUI is making this window's frame: a wake from within it
+    /// keeps the frames coming, at the cadence the frame then reports.
+    in_frame: Cell<bool>,
+    /// How often GPUI wants this window's frames, as its last frame said,
+    /// or every refresh once it asked for a frame from outside one.
+    frame_cadence: Cell<FrameCadence>,
     /// Callback for input events
     input_callback: CallbackSlot<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>,
     /// Callback for active status changes
@@ -427,6 +434,8 @@ pub(crate) struct IosWindowState {
     /// Callback for appearance changes
     appearance_changed_callback: CallbackSlot<Box<dyn FnMut()>>,
     insets_changed_callback: CallbackSlot<Box<dyn FnMut(WindowInsets)>>,
+    /// The insets GPUI was last told of.
+    notified_insets: RefCell<Option<WindowInsets>>,
     keyboard_dismiss_touch: Cell<Option<KeyboardDismissTouch>>,
     /// Where the back gesture an element claimed started, while it runs.
     back_gesture_start: Cell<Option<Point<Pixels>>>,
@@ -580,6 +589,8 @@ impl IosWindow {
             input_handler: CallbackSlot::default(),
             request_frame_callback: CallbackSlot::default(),
             force_next_frame: Cell::new(true),
+            in_frame: Cell::new(false),
+            frame_cadence: Cell::new(FrameCadence::EveryRefresh),
             input_callback: CallbackSlot::default(),
             active_status_callback: CallbackSlot::default(),
             visibility: Cell::new(WindowVisibility::Visible),
@@ -592,6 +603,7 @@ impl IosWindow {
             close_callback: CallbackSlot::default(),
             appearance_changed_callback: CallbackSlot::default(),
             insets_changed_callback: CallbackSlot::default(),
+            notified_insets: RefCell::new(None),
             keyboard_dismiss_touch: Cell::new(None),
             back_gesture_start: Cell::new(None),
             keyboard_height: Cell::new(0.),
@@ -850,14 +862,55 @@ impl IosWindowState {
 
     /// Asks for the frame the display link will show at `present_at`.
     pub(super) fn request_frame(&self, present_at: Option<Instant>) {
+        // Until the frame says otherwise, the window wants no more frames.
+        self.frame_cadence.set(FrameCadence::Idle);
         self.request_frame_callback.with(|callback| {
             let force_render = self.force_next_frame.replace(false);
+            self.in_frame.set(true);
             callback(RequestFrameOptions {
                 force_render,
                 present_at,
                 ..Default::default()
             });
+            self.in_frame.set(false);
         });
+    }
+
+    /// Asks the display link for this window's next frame. A wake from
+    /// outside the window's frame is demand its cadence did not foresee,
+    /// which the link serves at every refresh until the window's next
+    /// frame paces it again.
+    pub(super) fn wake_frames(&self) {
+        if !self.in_frame.get() {
+            self.frame_cadence.set(FrameCadence::EveryRefresh);
+        }
+        if let Some(platform) = self.platform.upgrade() {
+            platform.application.wake_display_link();
+        }
+    }
+
+    /// Asks the display link for a present with no frame drawn, which the
+    /// window's paced cadence may serve: the link keeps a quick enough pace,
+    /// and runs at every refresh again from a slow one or from rest.
+    pub(super) fn wake_for_present(&self) {
+        if !self.in_frame.get() && !paces_presents(self.frame_cadence.get()) {
+            self.frame_cadence.set(FrameCadence::EveryRefresh);
+        }
+        if let Some(platform) = self.platform.upgrade() {
+            platform.application.wake_display_link();
+        }
+    }
+
+    /// Draws the next frame whole, whatever GPUI thinks changed: after the
+    /// scene was in the background, what the window showed may be gone.
+    pub(super) fn force_frame(&self) {
+        self.force_next_frame.set(true);
+        self.frame_cadence.set(FrameCadence::EveryRefresh);
+    }
+
+    /// How often GPUI wants this window's frames.
+    pub(super) fn frame_cadence(&self) -> FrameCadence {
+        self.frame_cadence.get()
     }
 
     /// Query the safe area insets from the UIView.
@@ -922,9 +975,16 @@ impl IosWindowState {
         }
     }
 
+    /// Tells GPUI of the insets, which redraws the window whole, only when
+    /// they changed: UIKit lays the view out again far more often.
     fn notify_insets_changed(&self) {
+        let insets = self.current_insets();
+        if self.notified_insets.borrow().as_ref() == Some(&insets) {
+            return;
+        }
+        self.notified_insets.replace(Some(insets.clone()));
         self.insets_changed_callback
-            .with(|callback| callback(self.current_insets()));
+            .with(|callback| callback(insets));
     }
 
     fn notify_appearance_changed(&self) {
@@ -1237,6 +1297,31 @@ impl PlatformWindow for IosWindow {
     fn draw(&self, scene: &Scene) {
         self.renderer.lock().draw(scene);
         self.text_input_view.follow_field();
+        if let Some(platform) = self.platform.upgrade() {
+            platform.application.note_present();
+        }
+    }
+
+    fn schedule_frame(&self) {
+        self.wake_frames();
+    }
+
+    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
+        let window = Rc::downgrade(&self.state);
+        Some(Rc::new(move || {
+            if let Some(window) = window.upgrade() {
+                window.wake_frames();
+            }
+        }))
+    }
+
+    fn set_frame_cadence(&self, cadence: FrameCadence) {
+        self.frame_cadence.set(cadence);
+    }
+
+    fn wake_for_present(&self) -> bool {
+        self.state.wake_for_present();
+        true
     }
 
     fn draws_text_selection(&self) -> bool {

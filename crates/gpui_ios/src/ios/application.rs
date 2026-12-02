@@ -1,6 +1,6 @@
 use super::{CallbackSlot, forwarding, platform::IosPlatformState, window::IosWindowState};
-use gpui::{AppLifecyclePhase, WindowVisibility};
-use gpui_apple::main_thread_marker;
+use gpui::{AppLifecyclePhase, FrameCadence, WindowVisibility};
+use gpui_apple::{display_link::frame_rate_range, main_thread_marker};
 use objc2::{
     ClassType, DefinedClass, MainThreadOnly, Message, define_class, extern_class, extern_methods,
     msg_send,
@@ -12,7 +12,7 @@ use objc2_foundation::{
     NSDictionary, NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes, NSSet, NSString,
     NSUserActivity, NSUserActivityTypeBrowsingWeb,
 };
-use objc2_quartz_core::CADisplayLink;
+use objc2_quartz_core::{CADisplayLink, CAFrameRateRange};
 use objc2_ui_kit::{
     UIApplication, UIApplicationDelegate, UIApplicationLaunchOptionsKey, UIOpenURLContext, UIScene,
     UISceneConfiguration, UISceneConnectionOptions, UISceneDelegate, UISceneSession, UIWindowScene,
@@ -35,7 +35,28 @@ pub(super) struct IosApplicationState {
     // The link retains its delegate target, which only weakly references this state.
     display_link: RefCell<Option<Retained<CADisplayLink>>>,
     windows: RefCell<Vec<Weak<IosWindowState>>>,
+    /// Whether the scene is in the foreground, the only time the link runs.
+    foreground: Cell<bool>,
+    /// Whether the link is paused, as last set.
+    link_paused: Cell<bool>,
+    /// Whether the link's tick is delivering frames to the windows now.
+    in_tick: Cell<bool>,
+    /// Whether a window asked for a frame since the current tick began.
+    woken: Cell<bool>,
+    /// Whether a window presented during the current tick.
+    presented: Cell<bool>,
+    /// Ticks in a row in which no window presented, asked for a frame, or
+    /// wanted frames at a cadence.
+    idle_ticks: Cell<u32>,
+    /// The frame rates the link was last asked for; `None` for the range it
+    /// was made with.
+    frame_rate: Cell<Option<CAFrameRateRange>>,
 }
+
+/// Idle ticks in a row after which the link pauses. GPUI asks for every
+/// frame it wants, so one would do; a second covers demand that arrives
+/// between a tick and the window's next wake for the cost of one more tick.
+const IDLE_TICKS_BEFORE_PAUSE: u32 = 2;
 
 thread_local! {
     // UIKit constructs delegates by class name, including on scene restoration.
@@ -72,10 +93,22 @@ pub(super) fn run(platform: &Rc<IosPlatformState>, on_finish_launching: Box<dyn 
 
 impl IosApplicationState {
     fn set_display_link_paused(&self, paused: bool) {
+        if self.link_paused.get() == paused {
+            return;
+        }
         let display_link = self.display_link.borrow().clone();
         if let Some(display_link) = display_link {
             display_link.setPaused(paused);
+            self.link_paused.set(paused);
         }
+    }
+
+    /// Takes a new link, made paused, for the scene that just connected.
+    fn attach_display_link(&self, display_link: Retained<CADisplayLink>) {
+        self.stop_display_link();
+        *self.display_link.borrow_mut() = Some(display_link);
+        self.link_paused.set(true);
+        self.frame_rate.set(None);
     }
 
     fn stop_display_link(&self) {
@@ -83,6 +116,95 @@ impl IosApplicationState {
         if let Some(display_link) = display_link {
             display_link.invalidate();
         }
+    }
+
+    /// A window wants a frame: the link ticks again, at every refresh if the
+    /// window asked from outside a frame. In the background the wish waits
+    /// for the foreground, which draws every window anyway.
+    pub(super) fn wake_display_link(&self) {
+        self.woken.set(true);
+        if !self.in_tick.get() {
+            self.ask_frame_rate();
+        }
+        if self.foreground.get() {
+            self.idle_ticks.set(0);
+            self.set_display_link_paused(false);
+        }
+    }
+
+    /// A window presented: drew a frame, or showed its last one again.
+    pub(super) fn note_present(&self) {
+        self.presented.set(true);
+    }
+
+    /// Asks the link for the frame rates the windows' fastest cadence
+    /// wants, and returns that cadence.
+    fn ask_frame_rate(&self) -> FrameCadence {
+        let cadence = self
+            .windows
+            .borrow()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .fold(FrameCadence::Idle, |cadence, window| {
+                cadence.faster(window.frame_cadence())
+            });
+        if let Some(range) = frame_rate_range(cadence) {
+            let current = self
+                .frame_rate
+                .get()
+                .or_else(|| frame_rate_range(FrameCadence::EveryRefresh));
+            let display_link = self.display_link.borrow().clone();
+            if current != Some(range)
+                && let Some(display_link) = display_link
+            {
+                display_link.setPreferredFrameRateRange(range);
+                self.frame_rate.set(Some(range));
+            }
+        }
+        cadence
+    }
+
+    fn begin_tick(&self) {
+        self.in_tick.set(true);
+        self.woken.set(false);
+        self.presented.set(false);
+    }
+
+    /// Ends a tick: the link pauses once ticks in a row have passed in which
+    /// no window presented, asked for a frame, or wanted frames at a
+    /// cadence, and otherwise runs at the rates the windows want.
+    fn end_tick(&self) {
+        self.in_tick.set(false);
+        let cadence = self.ask_frame_rate();
+        if self.presented.get() || self.woken.get() || cadence != FrameCadence::Idle {
+            self.idle_ticks.set(0);
+            return;
+        }
+        let idle_ticks = self.idle_ticks.get() + 1;
+        if idle_ticks < IDLE_TICKS_BEFORE_PAUSE {
+            self.idle_ticks.set(idle_ticks);
+            return;
+        }
+        self.idle_ticks.set(0);
+        self.set_display_link_paused(true);
+    }
+
+    /// The scene came to the foreground: the link runs again, and every
+    /// window draws its next frame whole, so nothing from before is left on
+    /// screen however long the link was paused.
+    fn enter_foreground(&self) {
+        self.foreground.set(true);
+        self.with_windows(IosWindowState::force_frame);
+        self.idle_ticks.set(0);
+        self.ask_frame_rate();
+        self.set_display_link_paused(false);
+    }
+
+    /// The scene left the foreground: the link stops until it returns,
+    /// whatever the windows ask for.
+    fn leave_foreground(&self) {
+        self.foreground.set(false);
+        self.set_display_link_paused(true);
     }
 
     pub(super) fn window_scene(&self) -> Option<Retained<UIWindowScene>> {
@@ -310,9 +432,10 @@ define_class!(
         fn render_frame(&self, display_link: &CADisplayLink) {
             if let Some(platform) = self.ivars().upgrade() {
                 let present_at = super::events::instant_from_uptime(display_link.targetTimestamp());
-                platform
-                    .application
-                    .with_windows(|window| window.request_frame(present_at));
+                let application = &platform.application;
+                application.begin_tick();
+                application.with_windows(|window| window.request_frame(present_at));
+                application.end_tick();
             }
         }
     }
@@ -349,7 +472,8 @@ define_class!(
                 }
             }
 
-            application.stop_display_link();
+            // Paused until the scene comes to the foreground, and from then
+            // whenever no window wants frames.
             let display_link = unsafe {
                 let display_link =
                     CADisplayLink::displayLinkWithTarget_selector(self, sel!(renderFrame:));
@@ -360,12 +484,13 @@ define_class!(
                 );
                 display_link
             };
-            *application.display_link.borrow_mut() = Some(display_link);
+            application.attach_display_link(display_link);
         }
 
         #[unsafe(method(sceneDidDisconnect:))]
         fn did_disconnect(&self, scene: &UIScene) {
             if let Some(platform) = self.platform_for_scene(scene) {
+                platform.application.leave_foreground();
                 platform.application.stop_display_link();
                 platform.application.scene.borrow_mut().take();
                 platform.application.notify_app_lifecycle(AppLifecyclePhase::Disconnected);
@@ -375,7 +500,7 @@ define_class!(
         #[unsafe(method(sceneWillEnterForeground:))]
         fn will_enter_foreground(&self, scene: &UIScene) {
             if let Some(platform) = self.platform_for_scene(scene) {
-                platform.application.set_display_link_paused(false);
+                platform.application.enter_foreground();
                 platform.application.notify_app_lifecycle(AppLifecyclePhase::Foreground);
             }
         }
@@ -397,7 +522,7 @@ define_class!(
         #[unsafe(method(sceneDidEnterBackground:))]
         fn did_enter_background(&self, scene: &UIScene) {
             if let Some(platform) = self.platform_for_scene(scene) {
-                platform.application.set_display_link_paused(true);
+                platform.application.leave_foreground();
                 platform.application.notify_app_lifecycle(AppLifecyclePhase::Background);
             }
         }
@@ -464,6 +589,70 @@ mod tests {
         unrelated.setWebpageURL(Some(&url));
         state.continue_user_activity(&unrelated);
         assert_eq!(*received.borrow(), vec![url_string.to_string()]);
+    }
+
+    // The link runs only in the foreground and only while frames are wanted:
+    // a wake there unpauses it, ticks with nothing to do pause it again, and
+    // a wake in the background waits for the foreground.
+    #[test]
+    fn the_display_link_runs_only_while_frames_are_wanted_in_the_foreground() {
+        let state = IosApplicationState::default();
+        let target = NSObject::new();
+        // SAFETY: the link is never added to a run loop, so it never sends
+        // its selector, which the target answers anyway.
+        let display_link =
+            unsafe { CADisplayLink::displayLinkWithTarget_selector(&target, sel!(description)) };
+        state.attach_display_link(display_link.clone());
+        assert!(display_link.isPaused());
+
+        state.wake_display_link();
+        assert!(
+            display_link.isPaused(),
+            "a wake before the foreground waits for it"
+        );
+        state.enter_foreground();
+        assert!(!display_link.isPaused());
+
+        for _ in 1..IDLE_TICKS_BEFORE_PAUSE {
+            state.begin_tick();
+            state.end_tick();
+        }
+        state.begin_tick();
+        state.note_present();
+        state.end_tick();
+        assert!(
+            !display_link.isPaused(),
+            "a tick that presented starts the count again"
+        );
+        for _ in 0..IDLE_TICKS_BEFORE_PAUSE {
+            assert!(!display_link.isPaused());
+            state.begin_tick();
+            state.end_tick();
+        }
+        assert!(display_link.isPaused(), "idle ticks pause the link");
+
+        state.wake_display_link();
+        assert!(!display_link.isPaused());
+        state.begin_tick();
+        state.wake_display_link();
+        state.end_tick();
+        for _ in 1..IDLE_TICKS_BEFORE_PAUSE {
+            state.begin_tick();
+            state.end_tick();
+        }
+        assert!(
+            !display_link.isPaused(),
+            "a wake during a tick counts as wanting the next"
+        );
+
+        state.leave_foreground();
+        assert!(display_link.isPaused());
+        state.wake_display_link();
+        assert!(
+            display_link.isPaused(),
+            "nothing unpauses the link in the background"
+        );
+        state.stop_display_link();
     }
 
     #[test]

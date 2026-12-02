@@ -2376,12 +2376,48 @@ struct ShaderRun {
 }
 
 impl PresentPlan {
-    /// Whether presenting the plan at `at` shows something new: a shader on
-    /// it moves, changed, or has its landing present due.
+    /// Whether presenting the plan at `at` shows something a shader on it
+    /// asks to be shown: it changed, has its landing present due, or moves
+    /// and its pacing lets it present ([`gpui::ShaderUniforms::wants_present`]).
     pub fn moving(&self, at: std::time::Instant) -> bool {
         self.shaders
             .iter()
-            .any(|shader| shader.uniforms.is_live(at))
+            .any(|shader| shader.uniforms.wants_present(at))
+    }
+
+    /// Whether a shader the frame draws, layer groups' included, keeps the
+    /// window's refreshes coming at `at`, paced or not.
+    pub fn live(&self, at: std::time::Instant) -> bool {
+        self.shaders
+            .iter()
+            .map(|shader| &shader.uniforms)
+            .chain(&self.group_uniforms)
+            .any(|uniforms| uniforms.is_live(at))
+    }
+
+    /// Whether the present into `drawable` at `at` can be let go: the
+    /// frame's shaders, layer groups' included, move with none due, each
+    /// paced and short of its interval, no layer group is still to land,
+    /// and the frame still holds for the drawable. It would show nothing
+    /// worth a present, and nothing needs the window's thread.
+    pub fn waiting(
+        &self,
+        drawable: &ProtocolObject<dyn CAMetalDrawable>,
+        at: std::time::Instant,
+    ) -> bool {
+        if self.groups_moving
+            || !self.live(at)
+            || self
+                .shaders
+                .iter()
+                .map(|shader| &shader.uniforms)
+                .chain(&self.group_uniforms)
+                .any(|uniforms| uniforms.wants_present(at))
+        {
+            return false;
+        }
+        let texture = drawable.texture();
+        self.holds(texture.width(), texture.height(), at)
     }
 
     /// Whether the plan alone can show the present at `at` in a drawable of

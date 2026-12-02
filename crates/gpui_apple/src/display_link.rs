@@ -1,4 +1,5 @@
 use block2::RcBlock;
+use gpui::FrameCadence;
 use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
     rc::Retained,
@@ -9,7 +10,8 @@ use objc2_foundation::{
     NSDefaultRunLoopMode, NSObject, NSObjectProtocol, NSPort, NSRunLoop, NSRunLoopCommonModes,
 };
 use objc2_quartz_core::{
-    CAMetalDisplayLink, CAMetalDisplayLinkDelegate, CAMetalDisplayLinkUpdate, CAMetalLayer,
+    CAFrameRateRange, CAFrameRateRangeDefault, CAMetalDisplayLink, CAMetalDisplayLinkDelegate,
+    CAMetalDisplayLinkUpdate, CAMetalLayer,
 };
 use std::{
     cell::Cell,
@@ -17,6 +19,7 @@ use std::{
     marker::PhantomData,
     sync::{Mutex, OnceLock, PoisonError},
     thread::ThreadId,
+    time::Duration,
 };
 
 struct MetalDisplayLinkDelegateIvars {
@@ -198,6 +201,42 @@ fn set_layer_linked(layer: usize, linked: bool) {
     }
 }
 
+/// The frame rates a display link is asked for while the windows it serves
+/// want frames at `cadence`: the display's own range for every refresh, and
+/// as often as a paced cadence asks and no more, so that the display can
+/// refresh no faster. `None` while they want none, leaving the range as it
+/// is: an idle link is paused instead.
+pub fn frame_rate_range(cadence: FrameCadence) -> Option<CAFrameRateRange> {
+    match cadence {
+        // SAFETY: a constant QuartzCore exports, read by value.
+        FrameCadence::EveryRefresh => Some(unsafe { CAFrameRateRangeDefault }),
+        FrameCadence::Paced(interval) => {
+            // Slower than a frame a second gains nothing a link can show.
+            let rate = (1.0 / interval.as_secs_f64()).max(1.0) as f32;
+            Some(CAFrameRateRange {
+                minimum: rate,
+                maximum: rate,
+                preferred: rate,
+            })
+        }
+        FrameCadence::Idle => None,
+    }
+}
+
+/// The slowest pace at which a window's link keeps its rate for a present
+/// asked for with no frame drawn: a shader's uniforms written, a dynamic
+/// colour set turning. At most a twentieth of a second late, it is shown
+/// without the link going back to every refresh, and so a shader written
+/// as often as it is paced, as level meters are, never flips the rate.
+const PRESENT_PACE: Duration = Duration::from_millis(50);
+
+/// Whether a window wanting frames at `cadence` can wait for its next
+/// paced frame to show a present asked for with no frame drawn, rather
+/// than its link going back to every refresh.
+pub fn paces_presents(cadence: FrameCadence) -> bool {
+    matches!(cadence, FrameCadence::Paced(interval) if interval <= PRESENT_PACE)
+}
+
 /// Whether a display link still holds `layer`, so that calling its
 /// `nextDrawable` would raise.
 pub fn is_layer_linked(layer: &CAMetalLayer) -> bool {
@@ -304,6 +343,17 @@ impl MetalFrameSource {
     pub fn is_paused(&self) -> bool {
         self.link.isPaused()
     }
+
+    /// Asks the link for updates at `range`'s frame rates. A link on the
+    /// present thread is asked there, in the order asked, as it is paused.
+    pub fn set_frame_rate_range(&self, range: CAFrameRateRange) {
+        if self.on_present_thread {
+            let link = self.link.clone();
+            PresentThread::get().perform(move || link.setPreferredFrameRateRange(range));
+        } else {
+            self.link.setPreferredFrameRateRange(range);
+        }
+    }
 }
 
 impl Drop for MetalFrameSource {
@@ -391,6 +441,27 @@ mod tests {
         drop(source);
         assert!(!is_layer_linked(&layer));
         assert!(layer.nextDrawable().is_some());
+    }
+
+    #[test]
+    fn a_paced_cadence_asks_for_its_own_rate_and_no_faster() {
+        let range = frame_rate_range(FrameCadence::Paced(Duration::from_millis(50)))
+            .expect("a paced cadence asks for a rate");
+        for rate in [range.minimum, range.maximum, range.preferred] {
+            assert!((rate - 20.0).abs() < 1e-3, "{rate}");
+        }
+        let slowest = frame_rate_range(FrameCadence::Paced(Duration::from_secs(10)))
+            .expect("a paced cadence asks for a rate");
+        assert_eq!(slowest.maximum, 1.0, "never below a frame a second");
+        assert!(frame_rate_range(FrameCadence::Idle).is_none());
+        assert!(paces_presents(FrameCadence::Paced(Duration::from_millis(
+            33
+        ))));
+        assert!(!paces_presents(FrameCadence::Paced(Duration::from_millis(
+            200
+        ))));
+        assert!(!paces_presents(FrameCadence::EveryRefresh));
+        assert!(!paces_presents(FrameCadence::Idle));
     }
 
     #[test]

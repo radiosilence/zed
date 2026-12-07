@@ -61,13 +61,10 @@ use dispatch2::{
     _dispatch_source_type_data_add, DispatchObject, DispatchQueue, DispatchRetained, DispatchSource,
 };
 use gpui::{FrameCadence, FrameRequestSource, PlatformFrameSignal};
-use gpui_apple::{
-    display_link::{MetalFrameSource, frame_rate_range, paces_presents},
-    metal_renderer::PresentPlan,
-};
+use gpui_apple::{display_link::MetalFrameSource, metal_renderer::PresentPlan};
 use gpui_util::ResultExt;
 use objc2::{rc::Retained, runtime::ProtocolObject};
-use objc2_quartz_core::{CAFrameRateRange, CAMetalDrawable};
+use objc2_quartz_core::CAMetalDrawable;
 use scheduler::Instant;
 use std::{
     cell::{Cell, RefCell},
@@ -308,20 +305,16 @@ fn unsubscribe(display_id: CGDirectDisplayID, subscriber_id: SubscriberId) {
 /// The link pauses after any update in which GPUI neither drew, presented,
 /// nor asked for more frames, so an idle window acquires no drawables. GPUI
 /// decides when frames are needed (including presenting after high-rate
-/// input); this only stops the link between those decisions. While GPUI
-/// wants frames only at a paced cadence, the link is slowed to it.
+/// input); this only stops the link between those decisions. The link
+/// keeps the display's own frame rates: a drawable reaches the screen at
+/// its update's target, and a link slowed and sped up again would target a
+/// new frame before an older one already on its way.
 pub struct MetalFrames {
     source: RefCell<Option<MetalFrameSource>>,
     /// Whether GPUI asked for a frame since the current update began.
     woken: Cell<bool>,
-    /// Whether the main thread is in an update: a wake from within one is
-    /// GPUI keeping its frames coming, which its cadence then paces.
-    in_frame: Cell<bool>,
     /// How often GPUI wants frames, as the current update said.
     cadence: Cell<FrameCadence>,
-    /// The frame rates the link was last asked for; `None` for the range
-    /// it was made with.
-    frame_rate: Cell<Option<CAFrameRateRange>>,
     /// What the link's thread presents itself, and hands the main thread.
     off_main: Arc<OffMain>,
 }
@@ -334,9 +327,7 @@ impl MetalFrames {
         Self {
             source: RefCell::default(),
             woken: Cell::default(),
-            in_frame: Cell::default(),
             cadence: Cell::new(FrameCadence::Idle),
-            frame_rate: Cell::default(),
             off_main: Arc::new(OffMain {
                 wanted: AtomicBool::new(true),
                 busy: AtomicBool::new(false),
@@ -359,8 +350,6 @@ impl MetalFrames {
         if source.is_none() {
             self.off_main.detach();
         }
-        // A new link starts at its own range.
-        self.frame_rate.set(None);
         *self.source.borrow_mut() = source;
     }
 
@@ -376,34 +365,22 @@ impl MetalFrames {
             && let Some(source) = source.as_ref()
         {
             source.set_paused(false);
-            // A wake from outside an update is new demand, which no cadence
-            // foresaw: the link runs at every refresh again until the next
-            // update paces it.
-            if !self.in_frame.get() {
-                self.ask_frame_rate(source, FrameCadence::EveryRefresh);
-            }
         }
     }
 
     /// Wakes the link for a present with no frame drawn, which its thread
     /// makes from the window's last frame where that frame can show it,
-    /// leaving the main thread asleep. A link pacing the window quickly
-    /// enough keeps its rate; one paced slowly or at rest runs at every
-    /// refresh again.
+    /// leaving the main thread asleep.
     pub fn wake_for_present(&self) {
         if let Ok(source) = self.source.try_borrow()
             && let Some(source) = source.as_ref()
         {
             source.set_paused(false);
-            if !self.in_frame.get() && !paces_presents(self.cadence.get()) {
-                self.ask_frame_rate(source, FrameCadence::EveryRefresh);
-            }
         }
     }
 
     pub fn begin_frame(&self) {
         self.woken.set(false);
-        self.in_frame.set(true);
         // Until GPUI says otherwise, it wants no more frames.
         self.cadence.set(FrameCadence::Idle);
         self.off_main.wanted.store(false, Ordering::Relaxed);
@@ -412,22 +389,6 @@ impl MetalFrames {
     /// How often GPUI wants frames after the current update.
     pub fn set_cadence(&self, cadence: FrameCadence) {
         self.cadence.set(cadence);
-    }
-
-    /// Asks the link for the frame rates `cadence` wants, unless it has
-    /// them already; an idle cadence leaves them as they are.
-    fn ask_frame_rate(&self, source: &MetalFrameSource, cadence: FrameCadence) {
-        let Some(range) = frame_rate_range(cadence) else {
-            return;
-        };
-        let current = self
-            .frame_rate
-            .get()
-            .or_else(|| frame_rate_range(FrameCadence::EveryRefresh));
-        if current != Some(range) {
-            self.frame_rate.set(Some(range));
-            source.set_frame_rate_range(range);
-        }
     }
 
     pub fn debug_state(&self) -> serde_json::Value {
@@ -445,21 +406,14 @@ impl MetalFrames {
     }
 
     /// Ends an update, pausing the link if GPUI neither used its drawable nor
-    /// asked for more frames while it ran, and otherwise asking the link
-    /// for the frame rates GPUI's cadence wants. Returns whether it paused.
+    /// asked for more frames while it ran. Returns whether it paused.
     ///
     /// Shaders moving paced, which the link's thread presents, keep the
     /// link running though the update asked for nothing.
     pub fn end_frame(&self, used_drawable: bool) -> bool {
-        self.in_frame.set(false);
-        let cadence = self.cadence.get();
-        let pause = !used_drawable && !self.woken.get() && cadence == FrameCadence::Idle;
-        if let Some(source) = self.source.borrow().as_ref() {
-            if pause {
-                source.set_paused(true);
-            } else {
-                self.ask_frame_rate(source, cadence);
-            }
+        let pause = !used_drawable && !self.woken.get() && self.cadence.get() == FrameCadence::Idle;
+        if pause && let Some(source) = self.source.borrow().as_ref() {
+            source.set_paused(true);
         }
         pause
     }

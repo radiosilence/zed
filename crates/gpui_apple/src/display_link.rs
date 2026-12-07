@@ -343,17 +343,6 @@ impl MetalFrameSource {
     pub fn is_paused(&self) -> bool {
         self.link.isPaused()
     }
-
-    /// Asks the link for updates at `range`'s frame rates. A link on the
-    /// present thread is asked there, in the order asked, as it is paused.
-    pub fn set_frame_rate_range(&self, range: CAFrameRateRange) {
-        if self.on_present_thread {
-            let link = self.link.clone();
-            PresentThread::get().perform(move || link.setPreferredFrameRateRange(range));
-        } else {
-            self.link.setPreferredFrameRateRange(range);
-        }
-    }
 }
 
 impl Drop for MetalFrameSource {

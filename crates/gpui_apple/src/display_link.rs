@@ -3,54 +3,50 @@ use gpui::FrameCadence;
 use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
     rc::Retained,
-    runtime::{AnyClass, ProtocolObject},
+    runtime::{AnyObject, Sel},
+    sel,
 };
 use objc2_core_foundation::{CFRetained, CFRunLoop, kCFRunLoopCommonModes};
 use objc2_foundation::{
     NSDefaultRunLoopMode, NSObject, NSObjectProtocol, NSPort, NSRunLoop, NSRunLoopCommonModes,
 };
-use objc2_quartz_core::{
-    CAFrameRateRange, CAFrameRateRangeDefault, CAMetalDisplayLink, CAMetalDisplayLinkDelegate,
-    CAMetalDisplayLinkUpdate, CAMetalLayer,
-};
+pub use objc2_quartz_core::CADisplayLink;
+use objc2_quartz_core::{CAFrameRateRange, CAFrameRateRangeDefault};
 use std::{
-    cell::Cell,
-    collections::HashMap,
+    cell::{Cell, RefCell},
     marker::PhantomData,
-    sync::{Mutex, OnceLock, PoisonError},
+    sync::OnceLock,
     thread::ThreadId,
     time::Duration,
 };
 
-struct MetalDisplayLinkDelegateIvars {
-    callback: Box<dyn Fn(&CAMetalDisplayLinkUpdate)>,
+struct DisplayLinkTargetIvars {
+    callback: Box<dyn Fn()>,
 }
 
 define_class!(
     // SAFETY: `NSObject` has no subclassing requirements.
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = MetalDisplayLinkDelegateIvars]
-    struct MetalDisplayLinkDelegate;
+    #[ivars = DisplayLinkTargetIvars]
+    struct DisplayLinkTarget;
 
-    unsafe impl NSObjectProtocol for MetalDisplayLinkDelegate {}
+    unsafe impl NSObjectProtocol for DisplayLinkTarget {}
 
-    unsafe impl CAMetalDisplayLinkDelegate for MetalDisplayLinkDelegate {
-        #[unsafe(method(metalDisplayLink:needsUpdate:))]
-        fn needs_update(&self, _link: &CAMetalDisplayLink, update: &CAMetalDisplayLinkUpdate) {
-            // The callback may destroy its frame source, releasing our owner's retain.
-            let delegate = self.retain();
-            (delegate.ivars().callback)(update);
+    impl DisplayLinkTarget {
+        #[unsafe(method(displayLinkFired:))]
+        fn display_link_fired(&self, _link: &CADisplayLink) {
+            // The callback may drop its `DisplayLink`, which calls `invalidate`
+            // and releases the link's strong reference to `self`.
+            let target = self.retain();
+            (target.ivars().callback)();
         }
     }
 );
 
-impl MetalDisplayLinkDelegate {
-    fn new(
-        main_thread: MainThreadMarker,
-        callback: impl Fn(&CAMetalDisplayLinkUpdate) + 'static,
-    ) -> Retained<Self> {
-        let this = Self::alloc(main_thread).set_ivars(MetalDisplayLinkDelegateIvars {
+impl DisplayLinkTarget {
+    fn new(main_thread: MainThreadMarker, callback: impl Fn() + 'static) -> Retained<Self> {
+        let this = Self::alloc(main_thread).set_ivars(DisplayLinkTargetIvars {
             callback: Box::new(callback),
         });
         // SAFETY: `NSObject`'s `init` is its designated initializer.
@@ -58,31 +54,31 @@ impl MetalDisplayLinkDelegate {
     }
 }
 
-struct PresentThreadDelegateIvars {
-    callback: Box<dyn Fn(&CAMetalDisplayLinkUpdate) + Send + Sync>,
+struct PresentThreadTargetIvars {
+    callback: Box<dyn Fn(&CADisplayLink) + Send + Sync>,
 }
 
 define_class!(
     // SAFETY: `NSObject` has no subclassing requirements.
     #[unsafe(super(NSObject))]
-    #[ivars = PresentThreadDelegateIvars]
-    struct PresentThreadDelegate;
+    #[ivars = PresentThreadTargetIvars]
+    struct PresentThreadTarget;
 
-    unsafe impl NSObjectProtocol for PresentThreadDelegate {}
+    unsafe impl NSObjectProtocol for PresentThreadTarget {}
 
-    unsafe impl CAMetalDisplayLinkDelegate for PresentThreadDelegate {
-        #[unsafe(method(metalDisplayLink:needsUpdate:))]
-        fn needs_update(&self, _link: &CAMetalDisplayLink, update: &CAMetalDisplayLinkUpdate) {
-            // The frame source may be dropped while this runs.
-            let delegate = self.retain();
-            (delegate.ivars().callback)(update);
+    impl PresentThreadTarget {
+        #[unsafe(method(displayLinkFired:))]
+        fn display_link_fired(&self, link: &CADisplayLink) {
+            // The link may be invalidated while this runs.
+            let target = self.retain();
+            (target.ivars().callback)(link);
         }
     }
 );
 
-impl PresentThreadDelegate {
-    fn new(callback: impl Fn(&CAMetalDisplayLinkUpdate) + Send + Sync + 'static) -> Retained<Self> {
-        let this = Self::alloc().set_ivars(PresentThreadDelegateIvars {
+impl PresentThreadTarget {
+    fn new(callback: impl Fn(&CADisplayLink) + Send + Sync + 'static) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(PresentThreadTargetIvars {
             callback: Box::new(callback),
         });
         // SAFETY: `NSObject`'s `init` is its designated initializer.
@@ -182,22 +178,178 @@ impl PresentThread {
     }
 }
 
-/// The layers a `CAMetalDisplayLink` holds, by address: from the link's
-/// creation until its invalidation has completed. While a link holds a
-/// layer, the layer's `nextDrawable` raises.
-static LINKED_LAYERS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
+/// A `CADisplayLink` whose ticks run on the present thread, shared by every
+/// such link, for presenting frames there while the main thread sleeps.
+/// It starts paused; it is paused, resumed, paced and invalidated on the
+/// present thread, in the order asked.
+pub struct PresentThreadLink {
+    link: Retained<CADisplayLink>,
+    // The link retains its target; holding it too keeps it alive until the
+    // link is invalidated on the present thread.
+    target: Retained<NSObject>,
+    _not_send: PhantomData<*const ()>,
+}
 
-fn set_layer_linked(layer: usize, linked: bool) {
-    let mut layers = LINKED_LAYERS.lock().unwrap_or_else(PoisonError::into_inner);
-    let layers = layers.get_or_insert_with(HashMap::default);
-    let links = layers.entry(layer).or_default();
-    if linked {
-        *links += 1;
-    } else {
-        *links = links.saturating_sub(1);
-        if *links == 0 {
-            layers.remove(&layer);
+impl PresentThreadLink {
+    /// Makes the link with `create(target, selector)` on this thread, as
+    /// `NSView`'s `displayLinkWithTarget:selector:` must be, and puts it on
+    /// the present thread, where `callback` runs at each tick.
+    pub fn new(
+        create: impl FnOnce(&AnyObject, Sel) -> Retained<CADisplayLink>,
+        callback: impl Fn(&CADisplayLink) + Send + Sync + 'static,
+    ) -> Self {
+        let target = PresentThreadTarget::new(callback);
+        let link = create(&target, sel!(displayLinkFired:));
+        link.setPaused(true);
+        // SAFETY: the present thread's run loop runs for the life of the
+        // process, and its sources may be added from any thread.
+        unsafe { link.addToRunLoop_forMode(&PresentThread::get().run_loop, NSRunLoopCommonModes) };
+        Self {
+            link,
+            target: Retained::into_super(target),
+            _not_send: PhantomData,
         }
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        let link = self.link.clone();
+        PresentThread::get().perform(move || link.setPaused(paused));
+    }
+
+    /// Asks the link for `range`, the rates a paced cadence wants.
+    pub fn set_frame_rate_range(&self, range: CAFrameRateRange) {
+        let link = self.link.clone();
+        PresentThread::get().perform(move || link.setPreferredFrameRateRange(range));
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.link.isPaused()
+    }
+}
+
+impl Drop for PresentThreadLink {
+    fn drop(&mut self) {
+        // The link is invalidated on the thread its ticks run on, and the
+        // target lives until then, so no tick runs without it. The drop waits,
+        // so the window the callback serves outlives every tick.
+        let link = self.link.clone();
+        let target = self.target.clone();
+        PresentThread::get().perform_and_wait(move || {
+            link.invalidate();
+            drop(target);
+        });
+    }
+}
+
+/// A main-run-loop `CADisplayLink` shared across Apple platforms (macOS 14+ and
+/// iOS/iPadOS).
+///
+/// Unlike `CAMetalDisplayLink`, `CADisplayLink` only paces frames: the renderer
+/// acquires drawables from `CAMetalLayer` and presents them immediately instead
+/// of queuing them for a `targetPresentationTimestamp` several refreshes ahead.
+pub struct DisplayLink {
+    link: Retained<CADisplayLink>,
+    target: Retained<DisplayLinkTarget>,
+    invalidated: Cell<bool>,
+    _main_thread: MainThreadMarker,
+}
+
+impl DisplayLink {
+    /// Starts delivering vsync ticks on the main run loop in common modes using
+    /// the `CADisplayLink` returned by `create(target, selector)`.
+    pub fn new(
+        main_thread: MainThreadMarker,
+        create: impl FnOnce(&AnyObject, Sel) -> Retained<CADisplayLink>,
+        callback: impl Fn() + 'static,
+    ) -> Self {
+        Self::build(main_thread, false, create, callback)
+    }
+
+    /// Creates a `CADisplayLink` registered on the main run loop in common
+    /// modes, initially paused until [`Self::set_paused`] resumes it.
+    pub fn new_paused(
+        main_thread: MainThreadMarker,
+        create: impl FnOnce(&AnyObject, Sel) -> Retained<CADisplayLink>,
+        callback: impl Fn() + 'static,
+    ) -> Self {
+        Self::build(main_thread, true, create, callback)
+    }
+
+    fn build(
+        main_thread: MainThreadMarker,
+        paused: bool,
+        create: impl FnOnce(&AnyObject, Sel) -> Retained<CADisplayLink>,
+        callback: impl Fn() + 'static,
+    ) -> Self {
+        let target = DisplayLinkTarget::new(main_thread, callback);
+        let link = Self::attach(&target, paused, create);
+        Self {
+            link,
+            target,
+            invalidated: Cell::new(false),
+            _main_thread: main_thread,
+        }
+    }
+
+    fn attach(
+        target: &DisplayLinkTarget,
+        paused: bool,
+        create: impl FnOnce(&AnyObject, Sel) -> Retained<CADisplayLink>,
+    ) -> Retained<CADisplayLink> {
+        let link = create(target, sel!(displayLinkFired:));
+        link.setPaused(paused);
+        // SAFETY: `DisplayLinkTarget` is main-thread-only, so this runs on the
+        // main thread, and the main run loop outlives the link.
+        unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
+        link
+    }
+
+    /// Replaces the `CADisplayLink` with a new one from `create`, keeping the
+    /// callback and paused state. Does nothing once invalidated.
+    pub fn recreate(&mut self, create: impl FnOnce(&AnyObject, Sel) -> Retained<CADisplayLink>) {
+        if self.is_invalidated() {
+            return;
+        }
+        let paused = self.is_paused();
+        self.link.invalidate();
+        self.link = Self::attach(&self.target, paused, create);
+    }
+
+    /// Starts delivering vsync ticks for the main display on iOS/iPadOS.
+    #[cfg(target_os = "ios")]
+    pub fn for_main_display(main_thread: MainThreadMarker, callback: impl Fn() + 'static) -> Self {
+        Self::new(
+            main_thread,
+            |target, selector| {
+                // SAFETY: `DisplayLink::new` supplies a target implementing `selector`.
+                unsafe { CADisplayLink::displayLinkWithTarget_selector(target, selector) }
+            },
+            callback,
+        )
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.link.setPaused(paused);
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.link.isPaused()
+    }
+
+    pub fn invalidate(&self) {
+        if !self.invalidated.replace(true) {
+            self.link.invalidate();
+        }
+    }
+
+    pub fn is_invalidated(&self) -> bool {
+        self.invalidated.get()
+    }
+}
+
+impl Drop for DisplayLink {
+    fn drop(&mut self) {
+        self.invalidate();
     }
 }
 
@@ -237,139 +389,144 @@ pub fn paces_presents(cadence: FrameCadence) -> bool {
     matches!(cadence, FrameCadence::Paced(interval) if interval <= PRESENT_PACE)
 }
 
-/// Whether a display link still holds `layer`, so that calling its
-/// `nextDrawable` would raise.
-pub fn is_layer_linked(layer: &CAMetalLayer) -> bool {
-    LINKED_LAYERS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .as_ref()
-        .is_some_and(|layers| layers.contains_key(&(layer as *const CAMetalLayer as usize)))
+#[derive(Debug, Clone, Copy)]
+pub struct DisplayLinkDebugState {
+    pub attached: bool,
+    pub active: bool,
+    pub paused: bool,
+    pub woken: bool,
 }
 
-/// A source of Metal drawables on macOS 14+ and iOS/iPadOS 17+.
+#[derive(Default)]
+struct FrameDemand {
+    /// Whether the owner currently permits display-link ticks (e.g. visible and
+    /// not inside a synchronous transaction draw).
+    active: Cell<bool>,
+    /// Whether GPUI asked for a frame since the current tick began.
+    woken: Cell<bool>,
+    /// Whether GPUI has presented since the previous tick began.
+    presented: Cell<bool>,
+}
+
+impl FrameDemand {
+    fn stop(&self) {
+        self.active.set(false);
+        self.presented.set(false);
+    }
+
+    fn wake(&self) -> bool {
+        self.woken.set(true);
+        self.active.get()
+    }
+
+    fn can_draw_early(&self) -> bool {
+        self.active.get() && !self.presented.get()
+    }
+
+    fn begin_frame(&self) {
+        self.woken.set(false);
+        self.presented.set(false);
+    }
+
+    fn should_pause_after_frame(&self) -> bool {
+        !self.presented.get() && !self.woken.get()
+    }
+}
+
+/// Demand-driven `CADisplayLink` frame state shared with GPUI's frame waker so
+/// that waking a paused link does not need to acquire a platform window lock.
 ///
-/// Callbacks run on the run loop the link is registered with:
-/// <https://developer.apple.com/documentation/quartzcore/cametaldisplaylink>.
-/// [`MetalFrameSource::new`] uses the main run loop, for a renderer drawing
-/// each frame on the foreground thread; [`MetalFrameSource::off_main`] a
-/// thread of its own, for presenting frames there.
-pub struct MetalFrameSource {
-    link: Retained<CAMetalDisplayLink>,
-    // The link holds its delegate weakly.
-    delegate: Retained<NSObject>,
-    /// The address of the layer the link holds.
-    layer: usize,
-    /// Whether the link runs on the present thread, where it is then paused
-    /// and invalidated, never from the main thread under its updates.
-    on_present_thread: bool,
-    _not_send: PhantomData<*const ()>,
+/// The link pauses after any tick in which GPUI neither presented nor asked for
+/// another frame, so an idle window receives no callbacks.
+pub struct DisplayLinkFrames {
+    link: RefCell<DisplayLink>,
+    demand: FrameDemand,
 }
 
-impl MetalFrameSource {
-    /// Whether this system has `CAMetalDisplayLink` (macOS 14+, iOS/iPadOS 17+).
-    pub fn is_available() -> bool {
-        AnyClass::get(c"CAMetalDisplayLink").is_some()
-    }
-
-    /// Starts delivering updates for `layer` on the main thread, or returns
-    /// `None` where `CAMetalDisplayLink` is unavailable.
+impl DisplayLinkFrames {
     pub fn new(
-        layer: &CAMetalLayer,
         main_thread: MainThreadMarker,
-        callback: impl Fn(&CAMetalDisplayLinkUpdate) + 'static,
-    ) -> Option<Self> {
-        if !Self::is_available() {
-            return None;
-        }
-        let delegate = MetalDisplayLinkDelegate::new(main_thread, callback);
-        let link = CAMetalDisplayLink::initWithMetalLayer(CAMetalDisplayLink::alloc(), layer);
-        link.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-        // The default range follows the display and system power policy:
-        // https://developer.apple.com/documentation/quartzcore/cametaldisplaylink/preferredframeraterange
-        // SAFETY: the retained marker confines the source to the main thread,
-        // and the main run loop outlives the source.
-        unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
-        let layer = layer as *const CAMetalLayer as usize;
-        set_layer_linked(layer, true);
-        Some(Self {
-            link,
-            delegate: Retained::into_super(delegate),
-            layer,
-            on_present_thread: false,
-            _not_send: PhantomData,
-        })
-    }
-
-    /// Starts delivering updates for `layer` on a thread presenting frames
-    /// off the main thread, shared by every such link, or returns `None`
-    /// where `CAMetalDisplayLink` is unavailable. The callback hands the
-    /// main thread whatever it does not present itself.
-    pub fn off_main(
-        layer: &CAMetalLayer,
-        callback: impl Fn(&CAMetalDisplayLinkUpdate) + Send + Sync + 'static,
-    ) -> Option<Self> {
-        if !Self::is_available() {
-            return None;
-        }
-        let delegate = PresentThreadDelegate::new(callback);
-        let link = CAMetalDisplayLink::initWithMetalLayer(CAMetalDisplayLink::alloc(), layer);
-        link.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-        // SAFETY: the present thread's run loop runs for the life of the
-        // process, and its sources may be added from any thread.
-        unsafe { link.addToRunLoop_forMode(&PresentThread::get().run_loop, NSRunLoopCommonModes) };
-        let layer = layer as *const CAMetalLayer as usize;
-        set_layer_linked(layer, true);
-        Some(Self {
-            link,
-            delegate: Retained::into_super(delegate),
-            layer,
-            on_present_thread: true,
-            _not_send: PhantomData,
-        })
-    }
-
-    /// A paused link delivers no updates and acquires no drawables. A link
-    /// on the present thread is paused there, in the order asked.
-    pub fn set_paused(&self, paused: bool) {
-        if self.on_present_thread {
-            let link = self.link.clone();
-            PresentThread::get().perform(move || link.setPaused(paused));
-        } else {
-            self.link.setPaused(paused);
+        create: impl FnOnce(&AnyObject, Sel) -> Retained<CADisplayLink>,
+        callback: impl Fn() + 'static,
+    ) -> Self {
+        Self {
+            link: RefCell::new(DisplayLink::new_paused(main_thread, create, callback)),
+            demand: FrameDemand::default(),
         }
     }
 
-    pub fn is_paused(&self) -> bool {
-        self.link.isPaused()
+    pub fn resume(&self) {
+        self.demand.active.set(true);
+        self.link.borrow().set_paused(false);
     }
-}
 
-impl Drop for MetalFrameSource {
-    fn drop(&mut self) {
-        if self.on_present_thread {
-            // The link is invalidated on the thread its updates run on, and
-            // the delegate lives until then, so none runs without it. The
-            // drop waits for the invalidation: until it completes the link
-            // holds the layer, and a synchronous draw's `nextDrawable` on it
-            // raises.
-            let link = self.link.clone();
-            let delegate = self.delegate.clone();
-            PresentThread::get().perform_and_wait(move || {
-                link.invalidate();
-                drop(delegate);
-            });
-        } else {
-            self.link.invalidate();
+    pub fn stop(&self) {
+        self.demand.stop();
+        self.link.borrow().set_paused(true);
+    }
+
+    pub fn invalidate(&self) {
+        self.demand.stop();
+        self.link.borrow().invalidate();
+    }
+
+    /// Replaces the `CADisplayLink` with a new one from `create`, keeping the
+    /// frame demand and paused state.
+    pub fn rebuild(&self, create: impl FnOnce(&AnyObject, Sel) -> Retained<CADisplayLink>) {
+        self.link.borrow_mut().recreate(create);
+    }
+
+    pub fn wake(&self) {
+        if self.demand.wake() {
+            self.link.borrow().set_paused(false);
         }
-        set_layer_linked(self.layer, false);
+    }
+
+    pub fn has_pending_wake(&self) -> bool {
+        self.demand.woken.get()
+    }
+
+    pub fn clear_pending_wake(&self) {
+        self.demand.woken.set(false);
+    }
+
+    pub fn did_present(&self) {
+        self.demand.presented.set(true);
+    }
+
+    /// Whether an input-triggered draw can present immediately without
+    /// presenting more than once in the current refresh interval.
+    pub fn can_draw_early(&self) -> bool {
+        self.demand.can_draw_early()
+    }
+
+    pub fn begin_frame(&self) {
+        self.demand.begin_frame();
+    }
+
+    /// Ends a tick, pausing the link if GPUI neither presented nor asked for
+    /// another frame while it ran. Returns whether it paused.
+    pub fn end_frame(&self) -> bool {
+        let pause = self.demand.should_pause_after_frame();
+        if pause {
+            self.link.borrow().set_paused(true);
+        }
+        pause
+    }
+
+    pub fn debug_state(&self) -> DisplayLinkDebugState {
+        DisplayLinkDebugState {
+            attached: !self.link.borrow().is_invalidated(),
+            active: self.demand.active.get(),
+            paused: self.link.borrow().is_paused(),
+            woken: self.demand.woken.get(),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use objc2_metal::MTLCreateSystemDefaultDevice;
 
     /// Runs `work` on the present thread and waits for it.
     fn on_present_thread<R: Send + 'static>(work: impl FnOnce() -> R + Send + 'static) -> R {
@@ -378,58 +535,79 @@ mod tests {
         receiver.recv().unwrap()
     }
 
-    // A link on the present thread is paused there, after the work asked of
-    // the thread before it, not from the thread asking.
     #[test]
-    fn a_present_thread_link_is_paused_on_the_present_thread() {
-        if !MetalFrameSource::is_available() {
-            return;
-        }
-        let layer = CAMetalLayer::new();
-        layer.setDevice(MTLCreateSystemDefaultDevice().as_deref());
-        let source = MetalFrameSource::off_main(&layer, |_| {}).expect("a link");
-        // What the present thread was asked before this has run.
-        let settled = || on_present_thread(|| ());
-        settled();
-        assert!(!source.link.isPaused());
+    fn frames_pause_only_when_gpui_neither_presents_nor_asks_again() {
+        let demand = FrameDemand::default();
 
-        let (release, wait) = std::sync::mpsc::channel::<()>();
-        PresentThread::get().perform(move || wait.recv().unwrap());
-        source.set_paused(true);
+        demand.begin_frame();
+        demand.presented.set(true);
         assert!(
-            !source.link.isPaused(),
-            "the pause waits for the present thread"
+            !demand.should_pause_after_frame(),
+            "a frame that presented keeps the link running"
         );
-        release.send(()).unwrap();
-        settled();
-        assert!(source.link.isPaused());
-        source.set_paused(false);
-        settled();
-        assert!(!source.link.isPaused());
-        assert_eq!(
-            on_present_thread(|| std::thread::current().name().map(str::to_owned)),
-            Some("gpui-present".to_owned())
+
+        demand.begin_frame();
+        demand.wake();
+        assert!(
+            !demand.should_pause_after_frame(),
+            "a wake during the tick, like a throttled frame's retry, keeps it running"
         );
-        drop(source);
+
+        demand.wake();
+        demand.begin_frame();
+        assert!(
+            demand.should_pause_after_frame(),
+            "a wake before the tick was served by it"
+        );
+
+        demand.presented.set(true);
+        demand.begin_frame();
+        assert!(
+            demand.should_pause_after_frame(),
+            "a present before the tick, like an input-driven frame, was not this tick's"
+        );
+
+        demand.begin_frame();
+        assert!(
+            demand.should_pause_after_frame(),
+            "an idle tick pauses the link"
+        );
     }
 
-    // Dropping a present-thread link returns only once the link has let go
-    // of its layer, even while the present thread is busy, so the main
-    // thread can draw into the layer at once.
     #[test]
-    fn a_dropped_present_thread_link_has_released_its_layer() {
-        if !MetalFrameSource::is_available() {
-            return;
-        }
-        let layer = CAMetalLayer::new();
-        layer.setDevice(MTLCreateSystemDefaultDevice().as_deref());
-        layer.setDrawableSize(objc2_core_foundation::CGSize::new(16.0, 16.0));
-        let source = MetalFrameSource::off_main(&layer, |_| {}).expect("a link");
-        assert!(is_layer_linked(&layer));
-        PresentThread::get().perform(|| std::thread::sleep(std::time::Duration::from_millis(100)));
-        drop(source);
-        assert!(!is_layer_linked(&layer));
-        assert!(layer.nextDrawable().is_some());
+    fn early_draws_cap_at_one_present_until_next_tick() {
+        let demand = FrameDemand::default();
+        assert!(
+            !demand.can_draw_early(),
+            "an inactive link does not draw early"
+        );
+
+        demand.active.set(true);
+        assert!(
+            demand.can_draw_early(),
+            "idle active window draws the first keypress immediately"
+        );
+
+        demand.presented.set(true);
+        assert!(
+            !demand.can_draw_early(),
+            "a second keypress before vsync waits for the display-link tick"
+        );
+
+        demand.begin_frame();
+        assert!(
+            demand.can_draw_early(),
+            "the next vsync tick re-allows an early draw once idle"
+        );
+
+        demand.presented.set(true);
+        demand.stop();
+        assert!(!demand.can_draw_early());
+        demand.active.set(true);
+        assert!(
+            demand.can_draw_early(),
+            "stopping resets the presented flag"
+        );
     }
 
     #[test]

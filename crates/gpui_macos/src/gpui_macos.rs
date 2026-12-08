@@ -9,6 +9,8 @@ mod display_link;
 mod events;
 mod keyboard;
 mod pasteboard;
+mod quick_look;
+mod shader_presents;
 mod system_notifications;
 
 #[cfg(feature = "screen-capture")]
@@ -40,6 +42,7 @@ pub(crate) use display_link::*;
 pub(crate) use gpui_apple::{AppleActivity, AppleDispatcher, main_thread_marker};
 pub(crate) use keyboard::*;
 pub(crate) use platform::*;
+pub(crate) use shader_presents::ShaderPresents;
 pub(crate) use window::*;
 
 pub use platform::MacPlatform;

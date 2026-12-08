@@ -1,8 +1,8 @@
 //! Frame pacing for macOS windows.
 //!
-//! On macOS 14 and later a window is paced by a `CAMetalDisplayLink` on its
-//! layer ([`gpui_apple::display_link::MetalFrameSource`]). Earlier systems use
-//! the shared `CVDisplayLink` registry described below ([`WindowFrameSource`]).
+//! On macOS 14 and later a window is paced by its view's `CADisplayLink`
+//! ([`gpui_apple::display_link::DisplayLink`]). Earlier systems use the shared
+//! `CVDisplayLink` registry described below ([`WindowFrameSource`]).
 //!
 //! CVDisplayLink has no safe teardown: `CVDisplayLinkStop` merely flags the
 //! link's io thread to exit "soon" and returns immediately, and there is no
@@ -60,20 +60,13 @@ use core_graphics::display::CGDirectDisplayID;
 use dispatch2::{
     _dispatch_source_type_data_add, DispatchObject, DispatchQueue, DispatchRetained, DispatchSource,
 };
-use gpui::{FrameCadence, FrameRequestSource, PlatformFrameSignal};
-use gpui_apple::{display_link::MetalFrameSource, metal_renderer::PresentPlan};
+use gpui::{FrameRequestSource, PlatformFrameSignal};
 use gpui_util::ResultExt;
-use objc2::{rc::Retained, runtime::ProtocolObject};
-use objc2_quartz_core::CAMetalDrawable;
 use scheduler::Instant;
 use std::{
-    cell::{Cell, RefCell},
     collections::{BTreeMap, btree_map},
     ffi::c_void,
-    sync::{
-        Arc, Mutex, MutexGuard, PoisonError, TryLockError,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 
@@ -299,274 +292,6 @@ fn unsubscribe(display_id: CGDirectDisplayID, subscriber_id: SubscriberId) {
     }
 }
 
-/// A window's `CAMetalDisplayLink`, shared with GPUI's frame waker so that a
-/// wake reaches the current link without taking the window's lock.
-///
-/// The link pauses after any update in which GPUI neither drew, presented,
-/// nor asked for more frames, so an idle window acquires no drawables. GPUI
-/// decides when frames are needed (including presenting after high-rate
-/// input); this only stops the link between those decisions. The link
-/// keeps the display's own frame rates: a drawable reaches the screen at
-/// its update's target, and a link slowed and sped up again would target a
-/// new frame before an older one already on its way.
-pub struct MetalFrames {
-    source: RefCell<Option<MetalFrameSource>>,
-    /// Whether GPUI asked for a frame since the current update began.
-    woken: Cell<bool>,
-    /// How often GPUI wants frames, as the current update said.
-    cadence: Cell<FrameCadence>,
-    /// What the link's thread presents itself, and hands the main thread.
-    off_main: Arc<OffMain>,
-}
-
-impl MetalFrames {
-    /// Frames for a window whose link runs off the main thread: what it
-    /// does not present itself it hands to `callback(data)` on the main
-    /// queue, which takes it with [`OffMain::take`].
-    pub fn new(data: *mut c_void, callback: extern "C" fn(*mut c_void)) -> Self {
-        Self {
-            source: RefCell::default(),
-            woken: Cell::default(),
-            cadence: Cell::new(FrameCadence::Idle),
-            off_main: Arc::new(OffMain {
-                wanted: AtomicBool::new(true),
-                busy: AtomicBool::new(false),
-                plan: Mutex::new(None),
-                pending: Mutex::new(None),
-                link: AtomicU64::new(0),
-                frame_requests: main_queue_source(data, callback),
-            }),
-        }
-    }
-
-    pub fn off_main(&self) -> &Arc<OffMain> {
-        &self.off_main
-    }
-
-    /// Sets the window's link. A link is made for the generation
-    /// [`OffMain::link`] gives; detaching one ends that generation, so its
-    /// updates still on their way are dropped.
-    pub fn replace(&self, source: Option<MetalFrameSource>) {
-        if source.is_none() {
-            self.off_main.detach();
-        }
-        *self.source.borrow_mut() = source;
-    }
-
-    pub fn is_attached(&self) -> bool {
-        self.source.borrow().is_some()
-    }
-
-    pub fn wake(&self) {
-        self.woken.set(true);
-        self.off_main.wanted.store(true, Ordering::Relaxed);
-        // A source being replaced starts unpaused, so skipping it is safe.
-        if let Ok(source) = self.source.try_borrow()
-            && let Some(source) = source.as_ref()
-        {
-            source.set_paused(false);
-        }
-    }
-
-    /// Wakes the link for a present with no frame drawn, which its thread
-    /// makes from the window's last frame where that frame can show it,
-    /// leaving the main thread asleep.
-    pub fn wake_for_present(&self) {
-        if let Ok(source) = self.source.try_borrow()
-            && let Some(source) = source.as_ref()
-        {
-            source.set_paused(false);
-        }
-    }
-
-    pub fn begin_frame(&self) {
-        self.woken.set(false);
-        // Until GPUI says otherwise, it wants no more frames.
-        self.cadence.set(FrameCadence::Idle);
-        self.off_main.wanted.store(false, Ordering::Relaxed);
-    }
-
-    /// How often GPUI wants frames after the current update.
-    pub fn set_cadence(&self, cadence: FrameCadence) {
-        self.cadence.set(cadence);
-    }
-
-    pub fn debug_state(&self) -> serde_json::Value {
-        let paused = self
-            .source
-            .try_borrow()
-            .ok()
-            .and_then(|source| source.as_ref().map(MetalFrameSource::is_paused));
-        serde_json::json!({
-            "kind": "CAMetalDisplayLink",
-            "attached": self.is_attached(),
-            "paused": paused,
-            "woken": self.woken.get(),
-        })
-    }
-
-    /// Ends an update, pausing the link if GPUI neither used its drawable nor
-    /// asked for more frames while it ran. Returns whether it paused.
-    ///
-    /// Shaders moving paced, which the link's thread presents, keep the
-    /// link running though the update asked for nothing.
-    pub fn end_frame(&self, used_drawable: bool) -> bool {
-        let pause = !used_drawable && !self.woken.get() && self.cadence.get() == FrameCadence::Idle;
-        if pause && let Some(source) = self.source.borrow().as_ref() {
-            source.set_paused(true);
-        }
-        pause
-    }
-}
-
-impl MetalFrames {
-    /// Stops the link for good, as its window closes. The link's thread may
-    /// still hold the main-queue source; cancelling it means its handler,
-    /// whose context is the window's view, never runs again.
-    pub fn close(&self) {
-        self.replace(None);
-        self.off_main.frame_requests.cancel();
-    }
-}
-
-impl Drop for MetalFrames {
-    fn drop(&mut self) {
-        self.close();
-    }
-}
-
-/// A window's frames on the thread its `CAMetalDisplayLink` runs on.
-///
-/// While GPUI has asked for no frame and only shaders move, the link's
-/// thread presents the window's last frame again itself, from its present
-/// plan, and the main thread sleeps. Every other update, and every one the
-/// plan cannot show, is handed to the main thread as before.
-pub struct OffMain {
-    /// GPUI asked for a frame since the main thread last took one.
-    wanted: AtomicBool,
-    /// A frame handed to the main thread is not yet done.
-    busy: AtomicBool,
-    /// The window's last frame drawn with shaders. The main thread holds it
-    /// while it draws, so no older frame is presented after a newer one.
-    plan: Mutex<Option<Arc<PresentPlan>>>,
-    /// The update handed to the main thread, replaced by a newer one.
-    pending: Mutex<Option<PendingFrame>>,
-    /// The generation of the window's current link; each detach ends one.
-    link: AtomicU64,
-    frame_requests: DispatchRetained<DispatchSource>,
-}
-
-/// An update of a window's link, for the main thread to draw.
-pub struct PendingFrame {
-    pub drawable: Retained<ProtocolObject<dyn CAMetalDrawable>>,
-    pub signal_at: Option<Instant>,
-    /// When the update's drawable reaches the screen.
-    pub present_at: Instant,
-    /// The generation of the link the update came from.
-    pub link: u64,
-}
-
-// SAFETY: a drawable may be drawn into and presented from any thread.
-unsafe impl Send for PendingFrame {}
-
-impl OffMain {
-    /// The link's update: presented here when no frame is wanted and the
-    /// plan shows something new and holds for it, let go when only paced
-    /// shaders move and none is due, and handed to the main thread
-    /// otherwise. Whether it was presented here.
-    ///
-    /// Never waits for the plan: the thread presenting is shared by every
-    /// window, so one drawing on the main thread must not hold up the rest.
-    /// An update arriving while its window draws goes to the main thread.
-    pub fn update(&self, frame: PendingFrame) -> bool {
-        // A link detached since may still deliver an update or two.
-        if frame.link != self.link() {
-            return false;
-        }
-        if !self.wanted.load(Ordering::Relaxed) && !self.busy.load(Ordering::Relaxed) {
-            let plan = match self.plan.try_lock() {
-                Ok(plan) => Some(plan),
-                Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
-                Err(TryLockError::WouldBlock) => None,
-            };
-            if let Some(plan) = plan.as_ref().and_then(|plan| plan.as_ref()) {
-                if plan.moving(frame.present_at) {
-                    if plan.present(&frame.drawable, frame.present_at) {
-                        return true;
-                    }
-                } else if plan.waiting(&frame.drawable, frame.present_at) {
-                    // Nothing is due: the drawable goes back unused, and the
-                    // main thread sleeps on.
-                    return false;
-                }
-            }
-        }
-        self.busy.store(true, Ordering::Relaxed);
-        *self.pending.lock().unwrap_or_else(PoisonError::into_inner) = Some(frame);
-        self.frame_requests.merge_data(1);
-        false
-    }
-
-    /// The update handed to the main thread, if one from the current link
-    /// is waiting.
-    pub fn take(&self) -> Option<PendingFrame> {
-        self.pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-            .filter(|frame| frame.link == self.link())
-    }
-
-    /// The generation of the window's current link, for a new link to tag
-    /// its updates with.
-    pub fn link(&self) -> u64 {
-        self.link.load(Ordering::Acquire)
-    }
-
-    /// The window's link is gone: its generation ends, and any update it
-    /// handed over is dropped.
-    fn detach(&self) {
-        self.link.fetch_add(1, Ordering::AcqRel);
-        self.pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-    }
-
-    /// The main thread is done with the updates it was handed.
-    pub fn done(&self) {
-        self.busy.store(false, Ordering::Relaxed);
-    }
-
-    /// The plan the link's thread presents from, to be replaced by the
-    /// main thread as it draws, while held.
-    pub fn hold(&self) -> MutexGuard<'_, Option<Arc<PresentPlan>>> {
-        self.plan.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-/// A dispatch source that coalesces `merge_data` calls from any thread into
-/// calls of `callback(data)` on the main queue.
-fn main_queue_source(
-    data: *mut c_void,
-    callback: extern "C" fn(*mut c_void),
-) -> DispatchRetained<DispatchSource> {
-    unsafe {
-        let source = DispatchSource::new(
-            &raw const _dispatch_source_type_data_add as *mut _,
-            0,
-            0,
-            Some(DispatchQueue::main()),
-        );
-        source.set_context(data);
-        source.set_event_handler_f(callback);
-        // Resume before this source can ever be dropped: destroying a
-        // suspended dispatch source is undefined behavior (#50875).
-        source.resume();
-        source
-    }
-}
-
 /// A per-window source of frame requests, paced by the display the window is
 /// on. The wrapped dispatch source coalesces vsync ticks from the display's
 /// io thread and invokes `callback(data)` on the main queue.
@@ -578,8 +303,22 @@ pub struct WindowFrameSource {
 
 impl WindowFrameSource {
     pub fn new(data: *mut c_void, callback: extern "C" fn(*mut c_void)) -> Self {
+        let frame_requests = unsafe {
+            let frame_requests = DispatchSource::new(
+                &raw const _dispatch_source_type_data_add as *mut _,
+                0,
+                0,
+                Some(DispatchQueue::main()),
+            );
+            frame_requests.set_context(data);
+            frame_requests.set_event_handler_f(callback);
+            // Resume before this source can ever be dropped: destroying a
+            // suspended dispatch source is undefined behavior (#50875).
+            frame_requests.resume();
+            frame_requests
+        };
         Self {
-            frame_requests: main_queue_source(data, callback),
+            frame_requests,
             registration: None,
             signal: Arc::new(PlatformFrameSignal::new()),
         }
@@ -807,226 +546,6 @@ mod sys {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use objc2::{AnyThread, Message};
-    use objc2_quartz_core::CAMetalDisplayLink;
-
-    extern "C" fn no_frame(_: *mut c_void) {}
-
-    #[test]
-    fn metal_frames_pause_only_when_gpui_neither_draws_nor_asks_again() {
-        let frames = MetalFrames::new(std::ptr::null_mut(), no_frame);
-
-        frames.begin_frame();
-        assert!(
-            !frames.end_frame(true),
-            "a frame that drew keeps the link running"
-        );
-
-        frames.begin_frame();
-        frames.wake();
-        assert!(
-            !frames.end_frame(false),
-            "a wake during the update, like a throttled frame's retry, keeps it running"
-        );
-
-        frames.wake();
-        frames.begin_frame();
-        assert!(
-            frames.end_frame(false),
-            "a wake before the update was served by it"
-        );
-
-        frames.begin_frame();
-        assert!(frames.end_frame(false), "an idle update pauses the link");
-
-        frames.begin_frame();
-        frames.set_cadence(FrameCadence::Paced(Duration::from_millis(100)));
-        assert!(
-            !frames.end_frame(false),
-            "paced shaders, which the link's thread presents, keep it running"
-        );
-
-        frames.begin_frame();
-        assert!(
-            frames.end_frame(false),
-            "a cadence is the update's own, not the next's"
-        );
-    }
-
-    // An update is presented on the link's thread only while GPUI wants no
-    // frame, no frame handed over is still being drawn, and the window's last
-    // frame has a shader that moves; every other update goes to the main thread.
-    #[test]
-    fn an_update_is_presented_off_the_main_thread_only_while_only_shaders_move() {
-        static PROGRAM: gpui::ShaderProgram = gpui::ShaderProgram {
-            name: "test-off-main",
-            msl: r#"
-float4 shade(float2 position, float2 size, float time, constant float *u, texture2d<float> image, float4 tile) {
-    return float4(1.0, 0.0, 0.0, 1.0);
-}
-"#,
-            wgsl: "",
-            prepare: None,
-        };
-        let mut renderer =
-            crate::renderer::MetalRenderer::new(Default::default(), false, false).unwrap();
-        renderer.set_keeps_present_plan(true);
-        renderer.update_drawable_size(gpui::size(gpui::DevicePixels(64), gpui::DevicePixels(64)));
-        let layer = renderer
-            .layer()
-            .expect("window renderer has a layer")
-            .retain();
-        let frames = MetalFrames::new(std::ptr::null_mut(), no_frame);
-        let off_main = frames.off_main().clone();
-        let frame = || PendingFrame {
-            drawable: layer.nextDrawable().expect("a drawable"),
-            signal_at: None,
-            present_at: Instant::now(),
-            link: off_main.link(),
-        };
-
-        assert!(
-            !off_main.update(frame()),
-            "a new window wants its first frame"
-        );
-        assert!(off_main.take().is_some());
-        frames.begin_frame();
-        assert!(
-            !off_main.update(frame()),
-            "a frame handed over is being drawn"
-        );
-        off_main.done();
-        assert!(off_main.take().is_some());
-        assert!(!off_main.update(frame()), "nothing drawn yet to present");
-        off_main.done();
-
-        let uniforms = Arc::new(gpui::ShaderUniforms::new());
-        let bounds = gpui::Bounds {
-            origin: gpui::point(gpui::ScaledPixels(8.0), gpui::ScaledPixels(8.0)),
-            size: gpui::size(gpui::ScaledPixels(16.0), gpui::ScaledPixels(16.0)),
-        };
-        let mut scene = gpui::Scene::default();
-        scene.insert_primitive(gpui::PaintShader {
-            order: 0,
-            bounds,
-            content_mask: gpui::ContentMask { bounds },
-            program: &PROGRAM,
-            uniforms: uniforms.clone(),
-            image: None,
-            group: None,
-            group_inset: Default::default(),
-        });
-        scene.finish();
-        {
-            let mut plan = off_main.hold();
-            renderer.draw(&scene);
-            *plan = renderer.present_plan();
-        }
-        assert!(off_main.hold().is_some());
-        assert!(
-            !off_main.update(frame()),
-            "a shader at rest shows nothing new"
-        );
-        assert!(off_main.take().is_some());
-        off_main.done();
-        uniforms.present_continuously();
-        assert!(
-            off_main.update(frame()),
-            "a moving shader is presented here"
-        );
-        assert!(off_main.take().is_none());
-
-        frames.wake();
-        assert!(!off_main.update(frame()), "a frame GPUI wants goes to it");
-        assert!(off_main.take().is_some());
-        off_main.done();
-
-        frames.begin_frame();
-        {
-            let _drawing = off_main.hold();
-            assert!(
-                !off_main.update(frame()),
-                "an update while the window draws goes to the main thread, unwaited"
-            );
-        }
-        assert!(off_main.take().is_some());
-        off_main.done();
-        assert!(off_main.update(frame()), "and the next is presented here");
-
-        uniforms.set_present_interval(Duration::from_secs(3600));
-        assert!(
-            !off_main.update(frame()),
-            "a paced shader short of its interval shows nothing new"
-        );
-        assert!(off_main.take().is_none(), "and leaves the main thread be");
-        uniforms.set(0, 1.0);
-        assert!(
-            off_main.update(frame()),
-            "a write to it is presented here at once"
-        );
-    }
-
-    // A link detached is a generation ended: an update it delivers late, or
-    // one it handed over and the main thread has not taken, is dropped, so
-    // a link started after it never sees them.
-    #[test]
-    fn a_detached_links_updates_are_dropped() {
-        let mut renderer =
-            crate::renderer::MetalRenderer::new(Default::default(), false, false).unwrap();
-        renderer.update_drawable_size(gpui::size(gpui::DevicePixels(64), gpui::DevicePixels(64)));
-        let layer = renderer
-            .layer()
-            .expect("window renderer has a layer")
-            .retain();
-        let frames = MetalFrames::new(std::ptr::null_mut(), no_frame);
-        let off_main = frames.off_main().clone();
-        let frame = |link| PendingFrame {
-            drawable: layer.nextDrawable().expect("a drawable"),
-            signal_at: None,
-            present_at: Instant::now(),
-            link,
-        };
-
-        let old = off_main.link();
-        assert!(!off_main.update(frame(old)));
-        frames.replace(None);
-        assert!(
-            off_main.take().is_none(),
-            "detaching drops what was handed over"
-        );
-        off_main.done();
-
-        let new = off_main.link();
-        assert_ne!(new, old);
-        assert!(!off_main.update(frame(old)));
-        assert!(
-            off_main.take().is_none(),
-            "a late update of the old link is dropped"
-        );
-        assert!(!off_main.update(frame(new)));
-        assert!(off_main.take().is_some(), "the new link's is handed over");
-    }
-
-    #[test]
-    fn a_renderer_draws_normally_after_its_display_link_is_invalidated() {
-        if !MetalFrameSource::is_available() {
-            return;
-        }
-        let mut renderer =
-            crate::renderer::MetalRenderer::new(Default::default(), false, false).unwrap();
-        renderer.set_keeps_present_plan(true);
-        renderer.update_drawable_size(gpui::size(gpui::DevicePixels(64), gpui::DevicePixels(64)));
-        let layer = renderer.layer().expect("window renderer has a layer");
-        // The link is never added to a run loop: attaching it to the layer is
-        // the state under test.
-        let link = CAMetalDisplayLink::initWithMetalLayer(CAMetalDisplayLink::alloc(), layer);
-        renderer.set_display_link_attached(true);
-        renderer.draw(&gpui::Scene::default());
-
-        link.invalidate();
-        renderer.set_display_link_attached(false);
-        renderer.draw(&gpui::Scene::default());
-    }
 
     #[test]
     fn host_timestamp_preserves_request_age_at_different_clock_rates() {

@@ -12,7 +12,7 @@ use dispatch2::{
 };
 use gpui::FrameCadence;
 use gpui_apple::{
-    display_link::{CADisplayLink, PresentThreadLink, frame_rate_range},
+    display_link::{CADisplayLink, PresentThreadLink, frame_rate_range, paces_presents},
     metal_renderer::PresentPlan,
 };
 use objc2::{
@@ -101,7 +101,7 @@ impl ShaderPresents {
     /// The window is shown: its link runs while shaders move.
     pub fn start(&self) {
         self.active.set(true);
-        self.apply_cadence();
+        self.apply_cadence(true);
     }
 
     /// The window is hidden: its link stops until it is shown again.
@@ -119,7 +119,7 @@ impl ShaderPresents {
             return;
         }
         self.attach(create);
-        self.apply_cadence();
+        self.apply_cadence(true);
     }
 
     /// Makes the window's link with `create(target, selector)`, paused until
@@ -150,21 +150,27 @@ impl ShaderPresents {
     }
 
     /// How often GPUI wants presents after the frame just drawn: the link
-    /// runs at that pace, and stops while nothing moves.
+    /// runs at that pace, and stops while nothing moves. A link a tick
+    /// paused runs again even at an unchanged cadence: a frame asking for
+    /// presents means something moves again.
     pub fn set_cadence(&self, cadence: FrameCadence) {
-        if self.cadence.replace(cadence) != cadence {
-            self.apply_cadence();
-        }
+        let changed = self.cadence.replace(cadence) != cadence;
+        self.apply_cadence(changed);
     }
 
-    fn apply_cadence(&self) {
+    /// Runs the link at the cadence's pace, its rate range set again only
+    /// when `changed`, or stops it while nothing moves or the window is not
+    /// shown.
+    fn apply_cadence(&self, changed: bool) {
         let link = self.link.borrow();
         let Some(link) = link.as_ref() else {
             return;
         };
         match frame_rate_range(self.cadence.get()) {
             Some(range) if self.active.get() => {
-                link.set_frame_rate_range(range);
+                if changed {
+                    link.set_frame_rate_range(range);
+                }
                 link.set_paused(false);
             }
             _ => link.set_paused(true),
@@ -172,12 +178,19 @@ impl ShaderPresents {
     }
 
     /// A shader asks to be shown with no frame drawn: the link runs, if the
-    /// window is shown, and presents it.
+    /// window is shown, and presents it. A quick enough pace is kept; from a
+    /// slow one or from rest the link runs at every refresh, so the present
+    /// is not held back by the last cadence's rate.
     pub fn wake_for_present(&self) {
-        if self.active.get()
-            && let Some(link) = self.link.borrow().as_ref()
-        {
-            link.set_paused(false);
+        if !self.active.get() {
+            return;
+        }
+        let cadence = self.cadence.get();
+        if paces_presents(cadence) {
+            self.apply_cadence(false);
+        } else {
+            self.cadence.set(FrameCadence::EveryRefresh);
+            self.apply_cadence(cadence != FrameCadence::EveryRefresh);
         }
     }
 
@@ -248,14 +261,16 @@ impl Shared {
         let Some(plan) = plan.as_ref() else {
             return Tick::Pause;
         };
-        if !plan.live(at) {
-            return Tick::Pause;
-        }
+        // Before liveness: a write to a shader at rest is due to be shown,
+        // though nothing on the plan is live.
         if plan.moving(at) {
             return match self.layer.0.nextDrawable() {
                 Some(drawable) if plan.present(&drawable, at) => Tick::Presented,
                 _ => Tick::Draw,
             };
+        }
+        if !plan.live(at) {
+            return Tick::Pause;
         }
         let size = self.layer.0.drawableSize();
         if plan.waiting(size.width as usize, size.height as usize, at) {
@@ -339,6 +354,17 @@ float4 shade(float2 position, float2 size, float time, constant float *u, textur
             shared.step(Instant::now()),
             Tick::Pause,
             "a shader at rest moves nothing"
+        );
+        uniforms.set(0, 0.5);
+        assert_eq!(
+            shared.step(Instant::now()),
+            Tick::Presented,
+            "a write to a shader at rest is presented here"
+        );
+        assert_eq!(
+            shared.step(Instant::now()),
+            Tick::Pause,
+            "and once shown, it rests again"
         );
 
         uniforms.present_continuously();

@@ -1,15 +1,22 @@
+use block2::RcBlock;
 use gpui::FrameCadence;
 use objc2::{
-    DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
+    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
     rc::Retained,
     runtime::{AnyObject, Sel},
     sel,
 };
-use objc2_foundation::{NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes};
+use objc2_core_foundation::{CFRetained, CFRunLoop, kCFRunLoopCommonModes};
+use objc2_foundation::{
+    NSDefaultRunLoopMode, NSObject, NSObjectProtocol, NSPort, NSRunLoop, NSRunLoopCommonModes,
+};
 pub use objc2_quartz_core::CADisplayLink;
 use objc2_quartz_core::{CAFrameRateRange, CAFrameRateRangeDefault};
 use std::{
     cell::{Cell, RefCell},
+    marker::PhantomData,
+    sync::OnceLock,
+    thread::ThreadId,
     time::Duration,
 };
 
@@ -44,6 +51,193 @@ impl DisplayLinkTarget {
         });
         // SAFETY: `NSObject`'s `init` is its designated initializer.
         unsafe { msg_send![super(this), init] }
+    }
+}
+
+struct PresentThreadTargetIvars {
+    callback: Box<dyn Fn(&CADisplayLink) + Send + Sync>,
+}
+
+define_class!(
+    // SAFETY: `NSObject` has no subclassing requirements.
+    #[unsafe(super(NSObject))]
+    #[ivars = PresentThreadTargetIvars]
+    struct PresentThreadTarget;
+
+    unsafe impl NSObjectProtocol for PresentThreadTarget {}
+
+    impl PresentThreadTarget {
+        #[unsafe(method(displayLinkFired:))]
+        fn display_link_fired(&self, link: &CADisplayLink) {
+            // The link may be invalidated while this runs.
+            let target = self.retain();
+            (target.ivars().callback)(link);
+        }
+    }
+);
+
+impl PresentThreadTarget {
+    fn new(callback: impl Fn(&CADisplayLink) + Send + Sync + 'static) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(PresentThreadTargetIvars {
+            callback: Box::new(callback),
+        });
+        // SAFETY: `NSObject`'s `init` is its designated initializer.
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+/// The thread that presents frames off the main thread, started the first
+/// time a link is put on it and kept for the process.
+struct PresentThread {
+    run_loop: Retained<NSRunLoop>,
+    cf_run_loop: CFRetained<CFRunLoop>,
+    thread: ThreadId,
+}
+
+// SAFETY: the run loop is only handed to `addToRunLoop:forMode:`, which adds
+// the link as a source of it, and to `CFRunLoopPerformBlock` and
+// `CFRunLoopWakeUp`; all three may be called from any thread.
+unsafe impl Send for PresentThread {}
+// SAFETY: as for `Send`.
+unsafe impl Sync for PresentThread {}
+
+impl PresentThread {
+    fn get() -> &'static Self {
+        static THREAD: OnceLock<PresentThread> = OnceLock::new();
+        THREAD.get_or_init(|| {
+            let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+            std::thread::Builder::new()
+                .name("gpui-present".into())
+                .spawn(move || {
+                    // Presents are on the display's deadline, as the main
+                    // thread's are.
+                    // SAFETY: sets this thread's own QoS class.
+                    unsafe {
+                        libc::pthread_set_qos_class_self_np(
+                            libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE,
+                            0,
+                        );
+                    }
+                    let run_loop = NSRunLoop::currentRunLoop();
+                    let cf_run_loop = CFRunLoop::current().expect("the thread's run loop");
+                    // A port keeps the run loop waiting while no link is on it.
+                    let port = NSPort::port();
+                    // SAFETY: the port and mode are valid, and this is the
+                    // run loop's own thread.
+                    unsafe { run_loop.addPort_forMode(&port, NSDefaultRunLoopMode) };
+                    sender
+                        .send(PresentThread {
+                            run_loop: run_loop.clone(),
+                            cf_run_loop,
+                            thread: std::thread::current().id(),
+                        })
+                        .ok();
+                    run_loop.run();
+                })
+                .expect("spawning the present thread");
+            receiver.recv().expect("the present thread's run loop")
+        })
+    }
+
+    /// Runs `work` on the present thread as its run loop next turns, after
+    /// any work asked for before it.
+    fn perform(&self, work: impl FnOnce() + 'static) {
+        let work = Cell::new(Some(work));
+        let block = RcBlock::new(move || {
+            if let Some(work) = work.take() {
+                work();
+            }
+        });
+        // SAFETY: the mode is the run loop's common modes, which its default
+        // mode is among, and the run loop copies the block. The block runs
+        // once, on the present thread, which is the only place its captures
+        // are used.
+        unsafe {
+            self.cf_run_loop.perform_block(
+                kCFRunLoopCommonModes.map(|mode| mode.as_ref()),
+                Some(&block),
+            );
+        }
+        self.cf_run_loop.wake_up();
+    }
+
+    /// Runs `work` on the present thread after any work asked for before
+    /// it, and returns once it has run. Work on the present thread never
+    /// waits for the main thread, so the main thread may wait for it.
+    fn perform_and_wait(&self, work: impl FnOnce() + 'static) {
+        if std::thread::current().id() == self.thread {
+            work();
+            return;
+        }
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        self.perform(move || {
+            work();
+            sender.send(()).ok();
+        });
+        receiver.recv().ok();
+    }
+}
+
+/// A `CADisplayLink` whose ticks run on the present thread, shared by every
+/// such link, for presenting frames there while the main thread sleeps.
+/// It starts paused; it is paused, resumed, paced and invalidated on the
+/// present thread, in the order asked.
+pub struct PresentThreadLink {
+    link: Retained<CADisplayLink>,
+    // The link retains its target; holding it too keeps it alive until the
+    // link is invalidated on the present thread.
+    target: Retained<NSObject>,
+    _not_send: PhantomData<*const ()>,
+}
+
+impl PresentThreadLink {
+    /// Makes the link with `create(target, selector)` on this thread, as
+    /// `NSView`'s `displayLinkWithTarget:selector:` must be, and puts it on
+    /// the present thread, where `callback` runs at each tick.
+    pub fn new(
+        create: impl FnOnce(&AnyObject, Sel) -> Retained<CADisplayLink>,
+        callback: impl Fn(&CADisplayLink) + Send + Sync + 'static,
+    ) -> Self {
+        let target = PresentThreadTarget::new(callback);
+        let link = create(&target, sel!(displayLinkFired:));
+        link.setPaused(true);
+        // SAFETY: the present thread's run loop runs for the life of the
+        // process, and its sources may be added from any thread.
+        unsafe { link.addToRunLoop_forMode(&PresentThread::get().run_loop, NSRunLoopCommonModes) };
+        Self {
+            link,
+            target: Retained::into_super(target),
+            _not_send: PhantomData,
+        }
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        let link = self.link.clone();
+        PresentThread::get().perform(move || link.setPaused(paused));
+    }
+
+    /// Asks the link for `range`, the rates a paced cadence wants.
+    pub fn set_frame_rate_range(&self, range: CAFrameRateRange) {
+        let link = self.link.clone();
+        PresentThread::get().perform(move || link.setPreferredFrameRateRange(range));
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.link.isPaused()
+    }
+}
+
+impl Drop for PresentThreadLink {
+    fn drop(&mut self) {
+        // The link is invalidated on the thread its ticks run on, and the
+        // target lives until then, so no tick runs without it. The drop waits,
+        // so the window the callback serves outlives every tick.
+        let link = self.link.clone();
+        let target = self.target.clone();
+        PresentThread::get().perform_and_wait(move || {
+            link.invalidate();
+            drop(target);
+        });
     }
 }
 
@@ -334,6 +528,13 @@ impl DisplayLinkFrames {
 mod tests {
     use super::*;
 
+    /// Runs `work` on the present thread and waits for it.
+    fn on_present_thread<R: Send + 'static>(work: impl FnOnce() -> R + Send + 'static) -> R {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        PresentThread::get().perform(move || sender.send(work()).unwrap());
+        receiver.recv().unwrap()
+    }
+
     #[test]
     fn frames_pause_only_when_gpui_neither_presents_nor_asks_again() {
         let demand = FrameDemand::default();
@@ -428,5 +629,19 @@ mod tests {
         ))));
         assert!(!paces_presents(FrameCadence::EveryRefresh));
         assert!(!paces_presents(FrameCadence::Idle));
+    }
+
+    #[test]
+    fn the_present_thread_runs_at_user_interactive_qos() {
+        let qos = on_present_thread(|| {
+            let mut qos = libc::qos_class_t::QOS_CLASS_UNSPECIFIED;
+            let mut relative = 0;
+            // SAFETY: both out-pointers are valid for the call.
+            unsafe {
+                libc::pthread_get_qos_class_np(libc::pthread_self(), &mut qos, &mut relative)
+            };
+            qos as u32
+        });
+        assert_eq!(qos, libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE as u32);
     }
 }

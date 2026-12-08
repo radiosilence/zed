@@ -2338,16 +2338,12 @@ impl PresentPlan {
             .any(|uniforms| uniforms.is_live(at))
     }
 
-    /// Whether the present into `drawable` at `at` can be let go: the
-    /// frame's shaders, layer groups' included, move with none due, each
-    /// paced and short of its interval, no layer group is still to land,
-    /// and the frame still holds for the drawable. It would show nothing
+    /// Whether the present at `at` into a drawable of `width` by `height`
+    /// can be let go: the frame's shaders, layer groups' included, move with
+    /// none due, each paced and short of its interval, no layer group is
+    /// still to land, and the frame still holds for the drawable. It would show nothing
     /// worth a present, and nothing needs the window's thread.
-    pub fn waiting(
-        &self,
-        drawable: &ProtocolObject<dyn CAMetalDrawable>,
-        at: std::time::Instant,
-    ) -> bool {
+    pub fn waiting(&self, width: usize, height: usize, at: std::time::Instant) -> bool {
         if self.groups_moving
             || !self.live(at)
             || self
@@ -2359,8 +2355,7 @@ impl PresentPlan {
         {
             return false;
         }
-        let texture = drawable.texture();
-        self.holds(texture.width(), texture.height(), at)
+        self.holds(width, height, at)
     }
 
     /// Whether the plan alone can show the present at `at` in a drawable of

@@ -1,5 +1,5 @@
 use crate::{
-    BoolExt, MacDisplay, NSRange, NSStringExt, TISCopyCurrentKeyboardInputSource,
+    BoolExt, MacDisplay, NSRange, NSStringExt, ShaderPresents, TISCopyCurrentKeyboardInputSource,
     TISGetInputSourceProperty, WindowFrameSource, events::platform_input_from_native,
     kTISPropertyInputSourceIsASCIICapable, kTISPropertyInputSourceType, kTISTypeKeyboardInputMode,
     ns_string, renderer,
@@ -692,6 +692,8 @@ struct MacWindowState {
     cursor_style: CursorStyle,
     cursor_visible: Arc<AtomicBool>,
     frame_source: FrameSource,
+    /// Presents of moving shaders off the main thread, with the view's link.
+    shader_presents: Option<Rc<ShaderPresents>>,
     renderer: renderer::Renderer,
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     event_callback: Option<Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>>,
@@ -914,7 +916,12 @@ impl MacWindowState {
             return;
         }
         match &mut self.frame_source {
-            FrameSource::View(frames) => frames.resume(),
+            FrameSource::View(frames) => {
+                frames.resume();
+                if let Some(presents) = &self.shader_presents {
+                    presents.start();
+                }
+            }
             FrameSource::DisplayLink(frame_source) => {
                 if let Some(existing) = frame_source.as_mut() {
                     existing.stop();
@@ -934,6 +941,9 @@ impl MacWindowState {
     }
 
     fn stop_display_link(&mut self) {
+        if let Some(presents) = &self.shader_presents {
+            presents.stop();
+        }
         match &mut self.frame_source {
             FrameSource::View(link) => link.stop(),
             FrameSource::DisplayLink(Some(frame_source)) => frame_source.stop(),
@@ -1037,6 +1047,9 @@ pub(crate) struct MacWindow(
     /// The view link's frame waker, kept outside the lock so waking never
     /// waits on it. `None` when a `CVDisplayLink` paces frames.
     Option<Rc<DisplayLinkFrames>>,
+    /// The window's presents of moving shaders, kept outside the lock for
+    /// the same reason; there with the view link.
+    Option<Rc<ShaderPresents>>,
 );
 
 impl MacWindow {
@@ -1065,7 +1078,7 @@ impl MacWindow {
         marker: MainThreadMarker,
     ) -> Result<Self> {
         autoreleasepool(|_| unsafe {
-            let renderer = renderer::new_renderer(renderer_context, false, use_display_p3)?;
+            let mut renderer = renderer::new_renderer(renderer_context, false, use_display_p3)?;
             let allows_automatic_window_tabbing = tabbing_identifier.is_some();
             if allows_automatic_window_tabbing {
                 let () = msg_send![class!(NSWindow), setAllowsAutomaticWindowTabbing: Bool::YES];
@@ -1168,6 +1181,7 @@ impl MacWindow {
 
             let native_view_ptr = NonNull::new_unchecked(native_view);
             let mut view_link = None;
+            let mut shader_presents = None;
             let state = Rc::new_cyclic(|weak_state| {
                 let frames = is_macos_version_at_least(NSOperatingSystemVersion {
                     majorVersion: 14,
@@ -1197,7 +1211,31 @@ impl MacWindow {
                     Some(frames) => FrameSource::View(frames.clone()),
                     None => FrameSource::DisplayLink(None),
                 };
+                // With the view's link, a window's moving shaders are
+                // presented from the plans its frames leave, off the main
+                // thread.
+                let presents = frames.is_some().then(|| {
+                    renderer.set_keeps_present_plan(true);
+                    let presents = Rc::new(ShaderPresents::new(
+                        renderer
+                            .layer()
+                            .expect("a window renderer's layer")
+                            .retain(),
+                        native_view.cast(),
+                        shader_presents_need_frame,
+                    ));
+                    let native_view = native_view_ptr.cast::<NSView>();
+                    presents.attach(|target, selector| {
+                        // `native_view` is a live `GPUIView`, and the link
+                        // supplies a target implementing `selector`.
+                        native_view
+                            .as_ref()
+                            .displayLinkWithTarget_selector(target, selector)
+                    });
+                    presents
+                });
                 view_link = frames;
+                shader_presents = presents.clone();
                 Mutex::new(MacWindowState {
                     handle,
                     foreground_executor,
@@ -1209,6 +1247,7 @@ impl MacWindow {
                     cursor_style: CursorStyle::Arrow,
                     cursor_visible,
                     frame_source,
+                    shader_presents: presents,
                     renderer,
                     request_frame_callback: None,
                     event_callback: None,
@@ -1255,7 +1294,7 @@ impl MacWindow {
                     native_views: native_views::NativeViews::default(),
                 })
             });
-            let mut window = Self(state, marker, view_link);
+            let mut window = Self(state, marker, view_link, shader_presents);
 
             (*native_window)
                 .class()
@@ -1501,6 +1540,9 @@ impl Drop for MacWindow {
         this.renderer.destroy();
         let window = this.native_window;
         let sheet_parent = this.sheet_parent.take();
+        if let Some(presents) = this.shader_presents.take() {
+            presents.close();
+        }
         match &mut this.frame_source {
             FrameSource::View(link) => link.invalidate(),
             FrameSource::DisplayLink(frame_source) => drop(frame_source.take()),
@@ -2306,7 +2348,16 @@ impl PlatformWindow for MacWindow {
         let native_view_layout = native_views::plan_layout(&this, scene);
         native_views::update_background(&mut this, scene);
         native_views::scene_drawn(&mut this, scene);
-        this.renderer.draw(scene);
+        match &self.3 {
+            // The plan is replaced under its lock, so the present thread
+            // never presents an older frame after this one.
+            Some(presents) => {
+                let mut plan = presents.hold();
+                this.renderer.draw(scene);
+                *plan = this.renderer.present_plan();
+            }
+            None => this.renderer.draw(scene),
+        }
         drop(this);
         native_views::apply_layout(&self.0, native_view_layout);
     }
@@ -2343,6 +2394,9 @@ impl PlatformWindow for MacWindow {
     // GPUI calls this without waking the frame waker when a window only needs
     // a present, so a paused view link must resume here too.
     fn schedule_frame(&self) {
+        if let Some(presents) = &self.3 {
+            presents.wake();
+        }
         if let Some(view_link) = &self.2 {
             view_link.wake();
         }
@@ -2350,11 +2404,33 @@ impl PlatformWindow for MacWindow {
 
     fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
         let view_link = Rc::downgrade(self.2.as_ref()?);
+        let presents = self.3.as_ref().map(Rc::downgrade);
         Some(Rc::new(move || {
+            if let Some(presents) = presents.as_ref().and_then(|presents| presents.upgrade()) {
+                presents.wake();
+            }
             if let Some(view_link) = view_link.upgrade() {
                 view_link.wake();
             }
         }))
+    }
+
+    fn presents_shaders(&self) -> bool {
+        self.3.is_some()
+    }
+
+    fn set_frame_cadence(&self, cadence: gpui::FrameCadence) {
+        if let Some(presents) = &self.3 {
+            presents.set_cadence(cadence);
+        }
+    }
+
+    fn wake_for_present(&self) -> bool {
+        let Some(presents) = &self.3 else {
+            return false;
+        };
+        presents.wake_for_present();
+        true
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
@@ -2426,6 +2502,7 @@ impl PlatformWindow for MacWindow {
                     "attached": false,
                 }),
             },
+            "shader_presents": state.shader_presents.as_ref().map(|presents| presents.debug_state()),
             "renderer": {
                 "presents_with_transaction": state.renderer.presents_with_transaction(),
                 "layer": layer,
@@ -3430,9 +3507,20 @@ extern "C" fn window_did_change_occlusion_state(this: &AnyObject, _: Sel, _: *mu
         if let FrameSource::View(frames) = &lock.frame_source {
             let frames = frames.clone();
             let native_view = lock.native_view.cast::<NSView>();
+            let presents = lock.shader_presents.clone();
             // AppKit may call back into the view while creating the link.
             drop(lock);
             rebuild_view_display_link(&frames, native_view);
+            if let Some(presents) = presents {
+                presents.rebuild(|target, selector| {
+                    // As for the view's link.
+                    unsafe {
+                        native_view
+                            .as_ref()
+                            .displayLinkWithTarget_selector(target, selector)
+                    }
+                });
+            }
             lock = window_state.lock();
         }
         lock.move_traffic_light();
@@ -3833,11 +3921,15 @@ fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
         return;
     };
     let frames = frames.clone();
+    let presents = lock.shader_presents.clone();
     let Some(mut callback) = lock.request_frame_callback.take() else {
         return;
     };
     drop(lock);
     frames.begin_frame();
+    if let Some(presents) = &presents {
+        presents.begin_frame();
+    }
     callback(RequestFrameOptions {
         signal_at,
         signal_source: FrameRequestSource::NativeCallback,
@@ -3846,6 +3938,25 @@ fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
     window_state.lock().request_frame_callback = Some(callback);
     frames.end_frame();
     native_views::check_pointer_after_frame(window_state);
+}
+
+/// The main queue's side of a window's shader presents: a tick the present
+/// plan could not show asks the view's link for a frame.
+extern "C" fn shader_presents_need_frame(view: *mut c_void) {
+    // SAFETY: the context is the window's view, and the source is cancelled
+    // before the window closes.
+    let window_state = unsafe { get_window_state(&*view.cast::<AnyObject>()) };
+    let lock = window_state.lock();
+    let FrameSource::View(frames) = &lock.frame_source else {
+        return;
+    };
+    let frames = frames.clone();
+    let presents = lock.shader_presents.clone();
+    drop(lock);
+    if let Some(presents) = presents {
+        presents.wake();
+    }
+    frames.wake();
 }
 
 /// Draws immediately after a key press instead of waiting up to a full refresh

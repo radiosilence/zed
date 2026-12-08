@@ -1489,6 +1489,7 @@ impl WgpuRendererCore {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
             device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -2201,6 +2202,7 @@ impl WgpuRendererCore {
                         usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                             | wgpu::TextureUsages::TEXTURE_BINDING,
                         view_formats: &[],
+                        texture_binding_view_dimension: None,
                     });
                     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
                     let bind_group = self.create_texture_bind_group("layer_group", &view);
@@ -2279,6 +2281,7 @@ impl WgpuRendererCore {
                             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                                 | wgpu::TextureUsages::TEXTURE_BINDING,
                             view_formats: &[],
+                            texture_binding_view_dimension: None,
                         });
                         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
                         let bind_group = self.create_texture_bind_group("shader_layer", &view);

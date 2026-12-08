@@ -7480,7 +7480,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-koan"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -7565,7 +7565,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-koan-apple"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "async-task",
@@ -7602,7 +7602,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-koan-d3d11"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "etagere",
@@ -7618,7 +7618,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-koan-ios"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
@@ -7642,7 +7642,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-koan-linux"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "accesskit",
  "accesskit_unix",
@@ -7684,7 +7684,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-koan-macos"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "accesskit",
  "accesskit_macos",
@@ -7725,7 +7725,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-koan-macros"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "gpui-koan",
  "heck 0.5.0",
@@ -7736,7 +7736,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-koan-platform"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "bench_metrics",
@@ -7753,7 +7753,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-koan-shared-string"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "schemars 1.0.4",
  "serde",
@@ -7762,7 +7762,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-koan-tokio"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "gpui-koan",
@@ -7772,7 +7772,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-koan-util"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "log",
@@ -7782,7 +7782,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-koan-web"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "async-channel 2.5.0",
@@ -7811,7 +7811,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-koan-wgpu"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -7840,7 +7840,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-koan-windows"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "accesskit",
  "accesskit_windows",

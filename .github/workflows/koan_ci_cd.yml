@@ -151,8 +151,9 @@ jobs:
     needs: changes
     # The one thing Linux cannot do: build gpui_macos and gpui_apple, whose
     # build script compiles the Metal shaders with Xcode's metal compiler,
-    # and run their tests against a Metal device.
-    if: needs.changes.outputs.apple == 'true'
+    # and run their tests against a Metal device. Never on a pull request:
+    # macOS runners are few, so it runs on the push to koan that merges one.
+    if: needs.changes.outputs.apple == 'true' && github.event_name != 'pull_request'
     runs-on: macos-latest
     timeout-minutes: 90
     steps:
